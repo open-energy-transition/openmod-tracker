@@ -50,11 +50,22 @@ jobs:
             touch "ids_before.txt"
           fi
 
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_CREDENTIALS }}
+
+      - name: Update PyPI download stats from BigQuery
+        run: pixi run get-pypi-downloads
+
       - name: Run pixi task
         env:
           GITLAB_TOKEN: ${{ secrets.GITLAB_TOKEN }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: pixi run classify-users
+
+      - name: Update package download stats
+        run: pixi run get-download-data
 
       - name: Check for file changes
         id: check-changes

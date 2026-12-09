@@ -30,6 +30,7 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 ### Added
 
 - New tools: xeona, NOSTES, ATLAS
+- Monthly inventory update CI queries BigQuery for PyPI download stats, updates `inventory/output/pypi_downloads.csv` and then updates package download stats (`get-pypi-downloads` pixi task).
 
 ## 2026-09-28
 

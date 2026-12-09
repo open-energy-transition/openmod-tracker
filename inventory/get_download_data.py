@@ -13,8 +13,8 @@ import click
 import pandas as pd
 import util
 from dateutil.relativedelta import relativedelta
+from get_pypi_downloads import query_file_downloads
 from get_stats import _get_conda_download_df
-from google.cloud import bigquery
 from pandas import Series
 from tqdm import tqdm
 
@@ -507,57 +507,6 @@ def get_expected_month_columns(months_back: int) -> list[str]:
         .tolist()
     )
     return sorted(months, reverse=True)
-
-
-def query_file_downloads(
-    package_name_list: list[str],
-    months_back: int,
-    bigquery_project_name: str = "openmod-tracker",
-) -> pd.DataFrame:
-    """Perform the BigQuery query to get the number of downloads for each package over a specified period, grouped by month and project.
-
-    Args:
-        package_name_list (list[str]): List of package names to query.
-        months_back (int): Number of months to look back.
-        bigquery_project_name (str): The BigQuery project name, by default "openmod-tracker".
-
-    Returns:
-        pd.DataFrame: DataFrame containing the number of downloads for each package, grouped by month and project.
-    """
-    # Validate and sanitize months_back
-    try:
-        months_back = int(months_back)
-    except (ValueError, TypeError):
-        raise ValueError("months_back must be an integer")
-
-    if months_back <= 0:
-        raise ValueError("months_back must be a positive integer")
-
-    client = bigquery.Client(project=bigquery_project_name)
-
-    query = f"""
-    SELECT
-      COUNT(*) AS num_downloads,
-      DATE_TRUNC(DATE(timestamp), MONTH) AS `month`,
-      file.project AS `project`
-    FROM `bigquery-public-data.pypi.file_downloads`
-    WHERE
-      details.ci is NULL
-      AND DATE(timestamp)
-        BETWEEN DATE_TRUNC(DATE_SUB(CURRENT_DATE(), INTERVAL {months_back + 1} MONTH), MONTH)
-        AND LAST_DAY(DATE_SUB(CURRENT_DATE(), INTERVAL 1 MONTH))
-      AND file.project IN UNNEST(@projects)
-    GROUP BY `month`, `project`
-    ORDER BY `month` DESC
-    """
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ArrayQueryParameter("projects", "STRING", package_name_list)
-        ]
-    )
-    query_job = client.query(query, job_config=job_config)
-    df = query_job.to_dataframe()
-    return df
 
 
 def _aggregate_conda_pkg_downloads(

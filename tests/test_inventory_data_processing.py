@@ -26,6 +26,9 @@ get_scores = load_module_from_file(INVENTORY_DIR / "get_scores.py", "get_scores"
 get_download_data = load_module_from_file(
     INVENTORY_DIR / "get_download_data.py", "get_download_data"
 )
+get_pypi_downloads = load_module_from_file(
+    INVENTORY_DIR / "get_pypi_downloads.py", "get_pypi_downloads"
+)
 
 # Path to cache data (CSV file, not a module)
 CACHE_DATA_PATH = INVENTORY_DIR / "manual_cache" / "package_urls_manual_search.csv"
@@ -970,3 +973,30 @@ class TestGetDownloadData:
         assert sorted(new_tools) == ["pkg-a", "pkg-b", "pkg-c"]
         assert sorted(existing_tools) == list()
         assert missing_months == ["2026-05", "2026-04"]
+
+
+def test_merge_pypi_downloads_prefers_queried_values():
+    """Queried package-months replace cached ones; cached months outside the query are kept."""
+    cached = pd.DataFrame(
+        {
+            "num_downloads": [10, 20],
+            "month": ["2024-01-01", "2024-02-01"],
+            "project": ["pypsa", "pypsa"],
+        }
+    )
+    queried = pd.DataFrame(
+        {
+            "num_downloads": [25, 30],
+            "month": pd.to_datetime(["2024-02-01", "2024-03-01"]).date,
+            "project": ["pypsa", "pypsa"],
+        }
+    )
+    expected = pd.DataFrame(
+        {
+            "num_downloads": [30, 25, 10],
+            "month": ["2024-03-01", "2024-02-01", "2024-01-01"],
+            "project": ["pypsa", "pypsa", "pypsa"],
+        }
+    )
+    result = get_pypi_downloads.merge_pypi_downloads(queried, cached)
+    pd.testing.assert_frame_equal(result, expected)

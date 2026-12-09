@@ -36,3 +36,6 @@ coverage.xml
 .ipynb_checkpoints
 .env
 logs/
+
+# Google Cloud credentials written by google-github-actions/auth in CI
+gha-creds-*.json

@@ -426,7 +426,7 @@ def user_locations_map(
         geo=dict(
             showframe=True,
             showcoastlines=True,
-            projection_type="equirectangular",
+            projection_type="equal earth",
             landcolor="rgb(243, 243, 243)",  # Light gray land
             oceancolor="rgb(220, 240, 255)",  # Light blue ocean
             coastlinecolor="rgb(80, 80, 80)",  # Darker coast lines

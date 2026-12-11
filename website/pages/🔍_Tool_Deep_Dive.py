@@ -1454,6 +1454,18 @@ def render_ossf_section(tool_url: str, tool_name: str, container: Any) -> None:
         container.info("No OSSF score data available for this tool.")
         return
 
+    # Render aggregated score header
+    score_row = scores.loc[tool_id]
+    agg = score_row.get("aggregated_score", "?")
+    agg_style = score_to_gradient(agg)
+
+    header_template = _jinja_env.get_template("ossf_tool_header.html.jinja")
+    header_html = header_template.render(
+        agg_style=agg_style,
+        agg=agg,
+    )
+    container.markdown(header_html, unsafe_allow_html=True)
+
     html_content = build_tool_detail_table(tool_id, scores, reasons)
     st.iframe(html_content, height=800)
 

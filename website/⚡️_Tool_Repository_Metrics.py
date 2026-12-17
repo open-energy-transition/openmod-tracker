@@ -6,6 +6,8 @@
 """Create Streamlit web app to visualise tool inventory data."""
 
 import datetime
+import functools
+import html
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
@@ -19,7 +21,6 @@ import plotly.graph_objects as go
 import streamlit as st
 import util
 from bs4 import BeautifulSoup
-from st_keyup import st_keyup
 
 OET_LOGO_FULL_NAME = "https://raw.githubusercontent.com/open-energy-transition/handbook/a8c0a9d55a543093008c7b58e7ed9efa6d9d633f/static/img/oet_standard_red_svg.svg"
 OET_LOGO_ABBREVIATED = "https://raw.githubusercontent.com/open-energy-transition/handbook/a8c0a9d55a543093008c7b58e7ed9efa6d9d633f/static/img/oet_standard_red_png.png"
@@ -116,6 +117,14 @@ LICENSE_GROUPS: dict[str, list[str]] = {
 EXTRA_COLUMNS = ["name_with_url", "Docs", "Score", "Interactions"]
 DEFAULT_ORDER = "Stars"
 NOT_OPEN_SOURCE_LANGUAGES = ["gams", "matlab", "jetbrains mps", "powerbuilder", "ampl"]
+FILTER_STATE_PREFIXES = (
+    "slider_",
+    "multiselect_",
+    "exclude_",
+    "score_toggle",
+    "scoring_",
+)
+DEEP_DIVE_PAGE = "pages/🔍_Tool_Deep_Dive.py"
 
 
 @st.cache_data
@@ -343,14 +352,15 @@ def add_scoring(cols: list[str]) -> float:
     Returns:
         float: Column score weighting
     """
-    st.toggle(
-        "Add score column to table",
-        value=util.get_state("score_toggle", False),
-        key="score_toggle",
-    )
+    # Initialize on first run
+    if "score_toggle" not in st.session_state:
+        st.session_state["score_toggle"] = False
+
+    # DON'T pass value - let Streamlit read from session_state automatically via key
+    st.toggle("Add score column to table", key="score_toggle")
 
     # Only show scoring controls when toggle is enabled
-    if util.get_state("score_toggle", False):
+    if st.session_state.get("score_toggle", False):
         selectbox_cols = st.columns(len(cols))
         selectbox_cols[0].selectbox(
             "Metric scaling method",
@@ -364,11 +374,11 @@ def add_scoring(cols: list[str]) -> float:
         score_cols = st.columns(len(cols))
         for i, score_col in enumerate(score_cols):
             col_name = cols[i]
+            st.session_state.setdefault(f"scoring_{col_name}", 0.5)
             number = score_col.number_input(
                 label=col_name,
                 min_value=0.0,
                 max_value=1.0,
-                value=0.5,
                 step=0.1,
                 format="%0.01f",
                 key=f"scoring_{col_name}",
@@ -396,6 +406,186 @@ def update_score_col(df: pd.DataFrame) -> pd.Series:
     return score
 
 
+def compute_download_metrics(df: pd.DataFrame) -> dict:
+    """Compute summary statistics for the metric widgets.
+
+    Parameters:
+        df: Long-format downloads DataFrame.
+
+    Returns:
+        Dict with latest_month, prev_month, totals, top tool name/count,
+        all_time_total, and tool count.
+    """
+    months = sorted(df["date"].unique())
+    last_full = months[-1]
+    prev_full = months[-2] if len(months) >= 2 else None
+
+    month_totals = df.groupby("date")["downloads"].sum()
+    latest_total = int(month_totals[last_full])
+    prev_total = int(month_totals[prev_full]) if prev_full is not None else None
+
+    top_series = df[df["date"] == last_full].groupby("display_name")["downloads"].sum()
+    top_tool = str(top_series.idxmax())
+    top_tool_dl = int(top_series.max())
+
+    first_month = months[0]
+
+    return {
+        "latest_month": last_full,
+        "prev_month": prev_full,
+        "latest_total": latest_total,
+        "prev_total": prev_total,
+        "top_tool": top_tool,
+        "top_tool_downloads": top_tool_dl,
+        "all_time_total": int(df["downloads"].sum()),
+        "tools_count": int(df["display_name"].nunique()),
+        "first_month": first_month,
+    }
+
+
+def show_download_metrics(metrics: dict) -> None:
+    """Render st.metric widgets in a four-column row.
+
+    Parameters:
+        metrics: Dict produced by compute_download_metrics().
+    """
+    st.subheader("📦 Package Download Statistics")
+
+    latest_label = metrics["latest_month"].strftime("%b %Y")
+    prev_label = (
+        metrics["prev_month"].strftime("%b %Y") if metrics["prev_month"] else None
+    )
+
+    delta_str = None
+    if metrics["prev_total"] is not None and metrics["prev_total"] > 0:
+        diff = metrics["latest_total"] - metrics["prev_total"]
+        delta_str = f"{diff:+,}  vs {prev_label}"
+
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric(
+        label=f"📥 Total Downloads — {latest_label}",
+        value=f"{metrics['latest_total']:,}",
+        delta=delta_str,
+    )
+    # Render top-tool with a smaller font so long names always fit
+    col2.markdown(
+        f"<div style='font-size:0.8rem; color:gray; margin-bottom:4px'>🏆 Top Tool — {latest_label}</div>"
+        f"<div style='font-size:1rem; font-weight:700; line-height:1.3; word-break:break-word'>{html.escape(metrics['top_tool'])}</div>"
+        f"<div style='font-size:0.85rem; color:gray; margin-top:4px'>{metrics['top_tool_downloads']:,} downloads</div>",
+        unsafe_allow_html=True,
+    )
+    col3.metric(label="📦 Tools with Download Data", value=str(metrics["tools_count"]))
+
+    date_range = f"from {metrics['first_month'].strftime('%b %Y')} to {metrics['latest_month'].strftime('%b %Y')}"
+    col4.metric(
+        label="🌐 All-Time Tracked Downloads",
+        value=f"{metrics['all_time_total']:,}",
+        help=f"Sum of all downloads {date_range}",
+    )
+
+
+GITHUB_ACTIVITY = {
+    "commit": ("🔨 Commits", "Commits to the default branch, excluding bots."),
+    "pr": (
+        "🔀 Pull Requests Opened",
+        "Pull requests opened, counted once each, excluding bots.",
+    ),
+    "issue": ("🐛 Issues Opened", "Issues opened, counted once each, excluding bots."),
+    "contributors": (
+        "👥 Active Contributors",
+        "GitHub users who committed, opened, reviewed or commented on a pull request or issue, excluding bots.",
+    ),
+}
+
+
+@st.cache_data
+def compute_interaction_metrics(filepath: Path, n_months: int = 12) -> dict:
+    """Count GitHub activity across all tracked repositories in the latest period and the period before it.
+
+    Args:
+        filepath: Path to user interactions csv.
+        n_months: Length of each period in months, ending at the latest interaction.
+
+    Returns:
+        Dict with the period end, period length, number of tracked repositories,
+        and for the `current` and `previous` periods the number of commits, pull requests,
+        issues and active contributors.
+    """
+    df = util.exclude_bot_interactions(interaction_df(filepath))
+    df = df[df["interaction"].isin(["commit", "pr", "issue"])].drop_duplicates()
+    items = df[(df["interaction"] == "commit") | (df["subtype"] == "author")]
+    repeated = items.duplicated(["interaction", "repo", "number"])
+    items = items[~repeated | (items["interaction"] == "commit")]
+
+    end = df["created"].max()
+    offset = pd.DateOffset(months=n_months)
+
+    def summarise(start: pd.Timestamp, stop: pd.Timestamp) -> dict[str, int]:
+        in_items = items[(items["created"] > start) & (items["created"] <= stop)]
+        in_df = df[(df["created"] > start) & (df["created"] <= stop)]
+        counts = in_items.groupby("interaction").size()
+        return {key: int(counts.get(key, 0)) for key in ["commit", "pr", "issue"]} | {
+            "contributors": int(in_df["username"].nunique())
+        }
+
+    return {
+        "end": end,
+        "n_months": n_months,
+        "repos": int(df["repo"].nunique()),
+        "current": summarise(end - offset, end),
+        "previous": summarise(end - 2 * offset, end - offset),
+    }
+
+
+def show_interaction_metrics(metrics: dict) -> None:
+    """Render GitHub activity st.metric widgets in a four-column row, with per-repository averages below.
+
+    Args:
+        metrics: Dict produced by compute_interaction_metrics().
+    """
+    st.subheader("💻 GitHub Activity")
+    n_months = metrics["n_months"]
+    current = metrics["current"]
+    for col, (key, (label, help_text)) in zip(st.columns(4), GITHUB_ACTIVITY.items()):
+        diff = current[key] - metrics["previous"][key]
+        col.metric(
+            label=label,
+            value=f"{current[key]:,}",
+            delta=f"{diff:+,} vs previous {n_months} months",
+            help=help_text,
+        )
+    repos = metrics["repos"]
+    st.caption(
+        f"Counts cover the {n_months} months to {metrics['end']:%d %b %Y} across {repos} tracked repositories. "
+        f"On average, each repository had {current['commit'] / repos:,.0f} commits, "
+        f"{current['pr'] / repos:,.0f} pull requests and {current['issue'] / repos:,.0f} new issues."
+    )
+
+
+def ecosystem_highlights(user_stats_dir: Path) -> None:
+    """Display ecosystem highlights section with user map, download stats and GitHub activity stats.
+
+    Args:
+        user_stats_dir: Path to directory containing user analysis output files.
+    """
+    st.header("🌟 Ecosystem Highlights", divider=True)
+    st.subheader("🌍 User Geographic Distribution")
+    user_df = util.load_user_classifications(
+        user_stats_dir / "user_classifications.csv"
+    )
+    fig = util.user_locations_map(
+        user_df.location, "Users by location across all tools"
+    )
+    st.plotly_chart(fig, key="ecosystem_country_map", width="stretch")
+    st.markdown("---")
+    downloads_df = util.load_downloads(user_stats_dir / "package_downloads.csv")
+    show_download_metrics(compute_download_metrics(downloads_df))
+    st.markdown("---")
+    show_interaction_metrics(
+        compute_interaction_metrics(user_stats_dir / "repo_interactions.csv")
+    )
+
+
 def normalise(
     df: pd.DataFrame, scaling_method: Literal["min-max", "rank"]
 ) -> pd.DataFrame:
@@ -415,13 +605,12 @@ def normalise(
 
 
 def slider(
-    col: pd.Series, reset_mode: bool, plot_dist: bool = True
+    col: pd.Series, plot_dist: bool = True
 ) -> tuple[float, float] | tuple[datetime.date, datetime.date]:
     """Generate a slider for numeric / datetime table data.
 
     Args:
         col (pd.Series): Data table column.
-        reset_mode (bool): Whether to reset slider to initial values.
         plot_dist (bool): If True, add a distribution plot of the column's data above the slider.
 
     Returns:
@@ -434,9 +623,13 @@ def slider(
         default_range = (col.min().date(), col.max().date())
     else:
         default_range = (col.min(), col.max())
-    current_range = (
-        default_range if reset_mode else util.get_state(state_name, default_range)
-    )
+
+    if state_name not in st.session_state:
+        st.session_state[state_name] = default_range
+
+    # Get current value for distribution plot
+    current_range = st.session_state[state_name]
+
     if col.dtype.kind == "M":
         slider_range = tuple(pd.Timestamp(i).timestamp() for i in current_range)
         col = col.apply(lambda x: x.timestamp())
@@ -446,11 +639,11 @@ def slider(
     if plot_dist:
         dist_plot(col, slider_range)
 
+    # DON'T pass value - let Streamlit read from session_state automatically via key
     selected_range = st.sidebar.slider(
         f"Range for {col.name}",
         min_value=default_range[0],
         max_value=default_range[1],
-        value=current_range,
         key=state_name,
     )
     if selected_range != default_range:
@@ -459,13 +652,12 @@ def slider(
     return selected_range
 
 
-def multiselect(unique_values: list[str], col: str, reset_mode: bool) -> list[str]:
+def multiselect(unique_values: list[str], col: str) -> list[str]:
     """Generate a multiselect box for categorical table data.
 
     Args:
         unique_values (list[str]): Unique categorical values.
         col (str): Column name.
-        reset_mode (bool): Whether to reset multiselect to initial values.
 
     Returns:
         list[str]: values given by multiselect to use in data table filtering.
@@ -475,69 +667,45 @@ def multiselect(unique_values: list[str], col: str, reset_mode: bool) -> list[st
           We handle that directly in this method.
     """
     state_name = f"multiselect_{col}"
-    current_selected = (
-        unique_values if reset_mode else util.get_state(state_name, unique_values)
+    is_language = col.lower() == "language"
+    exclude_proprietary = is_language and proprietary_language_toggle(
+        state_name, unique_values
     )
 
-    if col.lower() == "language":
-        exclude_proprietary = proprietary_language_toggle(reset_mode)
-        if exclude_proprietary:
-            current_selected = sorted(
-                set(current_selected).difference(NOT_OPEN_SOURCE_LANGUAGES)
-            )
-        else:
-            current_selected = sorted(
-                set(current_selected)
-                | util.get_state("selected_proprietary").intersection(unique_values)
-            )
+    if state_name not in st.session_state:
+        st.session_state[state_name] = (
+            sorted(set(unique_values).difference(NOT_OPEN_SOURCE_LANGUAGES))
+            if exclude_proprietary
+            else unique_values
+        )
+    elif exclude_proprietary:
+        st.session_state[state_name] = sorted(
+            set(st.session_state[state_name]).difference(NOT_OPEN_SOURCE_LANGUAGES)
+        )
 
     selected_values = st.sidebar.multiselect(
-        f"Select {col} values",
-        options=unique_values,
-        default=current_selected,
-        key=state_name,
+        f"Select {col} values", options=unique_values, key=state_name
     )
-
-    if col.lower() == "language" and not util.get_state("exclude_proprietary"):
-        util.set_state(
-            "selected_proprietary",
-            set(selected_values).intersection(NOT_OPEN_SOURCE_LANGUAGES),
-        )
 
     if selected_values != unique_values:
         util.get_state("filters")["multiselect"].append(col)
     return selected_values
 
 
-def reset(button_press: bool = False) -> bool:
-    """Return result of the reset button having been pressed.
-
-    Args:
-        button_press (bool, optional): If pressed, this will be True. Defaults to False.
-
-    Returns:
-        bool: True if it is time to reset, False otherwise.
-    """
-    # Reset filters button and logic
-    if button_press:
-        # Set a flag to indicate we want to reset
-        util.set_state("reset_filters", True)
-        st.rerun()
-
-    # Check if we need to reset filters
-    reset_mode = util.get_state("reset_filters", False)
-    if reset_mode:
-        # Clear the reset flag
-        util.set_state("reset_filters", False)
-    return reset_mode
+def reset_filters() -> None:
+    """Clear all filter-related session state so that widgets are reinitialised with their defaults."""
+    for key in list(st.session_state.keys()):
+        if key.startswith(FILTER_STATE_PREFIXES):
+            del st.session_state[key]
+    st.session_state.pop("selected_proprietary", None)
+    st.session_state.pop("filter_state_backup", None)
 
 
-def header_and_missing_value_toggle(col: pd.Series, reset_mode: bool) -> bool:
+def header_and_missing_value_toggle(col: pd.Series) -> bool:
     """Create sidebar subheader and missing value toggle for a column.
 
     Args:
         col (pd.Series): Stats table column.
-        reset_mode (bool): Whether to reset multiselect to initial values.
 
     Returns:
         bool: True if there are NaN values and the missing value toggle is switched on.
@@ -547,10 +715,11 @@ def header_and_missing_value_toggle(col: pd.Series, reset_mode: bool) -> bool:
     missing_count = col.isnull().sum()
     state_name = f"exclude_nan_{name}"
     if missing_count > 0:
+        if state_name not in st.session_state:
+            st.session_state[state_name] = False
+
         exclude_nan = st.sidebar.toggle(
-            f"Exclude {missing_count} tools missing `{name}` data",
-            value=False if reset_mode else util.get_state(state_name, False),
-            key=state_name,
+            f"Exclude {missing_count} tools missing `{name}` data", key=state_name
         )
         if exclude_nan:
             util.get_state("filters")["toggle"].append(name)
@@ -559,22 +728,47 @@ def header_and_missing_value_toggle(col: pd.Series, reset_mode: bool) -> bool:
     return exclude_nan
 
 
-def proprietary_language_toggle(reset_mode: bool) -> bool:
+def _on_proprietary_toggle(multiselect_key: str, unique_values: list[str]) -> None:
+    """Remove proprietary languages from, or restore them to, the language multiselect when the toggle changes.
+
+    Args:
+        multiselect_key (str): Session state key of the language multiselect.
+        unique_values (list[str]): Language multiselect options.
+    """
+    current = set(st.session_state[multiselect_key])
+    if st.session_state["exclude_proprietary"]:
+        st.session_state["selected_proprietary"] = current.intersection(
+            NOT_OPEN_SOURCE_LANGUAGES
+        )
+    else:
+        previously_selected = st.session_state.get(
+            "selected_proprietary", set(NOT_OPEN_SOURCE_LANGUAGES)
+        )
+        st.session_state[multiselect_key] = sorted(
+            current | previously_selected.intersection(unique_values)
+        )
+
+
+def proprietary_language_toggle(multiselect_key: str, unique_values: list[str]) -> bool:
     """Create toggle to add / remove tools using proprietary languages.
 
     Args:
-        reset_mode (bool): Whether to reset multiselect to initial values.
+        multiselect_key (str): Session state key of the language multiselect.
+        unique_values (list[str]): Language multiselect options.
 
     Returns:
-        bool: True if there are NaN values and the missing value toggle is switched on.
+        bool: True if tools using proprietary languages are to be excluded.
     """
-    exclude_proprietary = st.sidebar.toggle(
+    state_name = "exclude_proprietary"
+    if state_name not in st.session_state:
+        st.session_state[state_name] = True
+
+    return st.sidebar.toggle(
         "Exclude tools which can only run with access to proprietary software",
-        value=True if reset_mode else util.get_state("exclude_proprietary", True),
-        key="exclude_proprietary",
+        key=state_name,
+        on_change=_on_proprietary_toggle,
+        args=(multiselect_key, unique_values),
     )
-    util.init_state("selected_proprietary", set(NOT_OPEN_SOURCE_LANGUAGES))
-    return exclude_proprietary
 
 
 @st.cache_data
@@ -786,45 +980,57 @@ def preamble(latest_changes: str, n_tools: int, data_processing_text: str):
                If that's the case, [raise an issue on our project homepage](https://github.com/open-energy-transition/openmod-tracker/issues/new).
             """
         )
+
+
+def key_takeaways():
+    """Key takeaways section to show before the table."""
+    with st.expander("Key Takeaways from the Data", icon="💡"):
+        st.markdown(
+            """
+            - **Adoption Signals Matter**: High download counts, active contributors, and ongoing issue resolutions suggest healthy, well-maintained projects.
+              However, source code activity alone can be misleading — some highly starred projects have stalled development and some with limited source code development are in heavy use in supporting planning decisions.
+            - **Sustainability Risks**: Projects with fewer than 10 contributors face a higher risk of abandonment.
+              A committed and broad contributor base can be hard to come by and may need to be cultivated with financial support rather than relying on it to grow naturally.
+            - **Usability Gaps**: Some projects do not have builds of their tools indexed online (e.g., on PyPI or conda-forge), which may indicate poor release management and hinder long-term usability.
+            - **Interoperability Potential**: Many tools serve niche roles and may only be suitable for supporting decision-making as part of a tool suite.
+              This requires tools to be interoperable, using common nomenclature and data structures.
+            """
+        )
+
+    with st.expander("Beyond Data: The Need for Qualitative Assessments", icon="🔍"):
+        st.markdown(
+            """
+            While data helps filter out the most interesting tools, deeper investigation is needed to ensure a tool is the right fit.
+            Some key qualitative factors to consider:
+
+            - **Documentation Quality**: Are installation and usage guides clear and up to date?
+            - **Community Support**: Is there an active forum, mailing list, or issue tracker?
+            - **Use Cases**: Has the tool been applied in real-world projects similar to your needs?
+            - **Licensing & Governance**: Is it permissively licensed (e.g., MIT) or does it enforce restrictions (e.g., GPL)?
+            - **Collaboration Potential**: Can multiple stakeholders contribute effectively?
+
+            **By combining live data tracking with structured qualitative evaluation**, the energy community can reduce wasted investments and ensure the best tools remain available for researchers, grid operators, project developers, investors and policymakers alike.
+
+            **Have you found this platform useful, or want to see it grow in any specific way?** Share your thoughts and suggestions on our [project homepage](https://github.com/open-energy-transition/openmod-tracker/issues)!
+            """
+        )
+
     st.markdown(
-        f"""
+        """
         ## Open Energy Modelling Tools - Key Metrics
-
-        **Last Update**: {latest_changes}
         """
     )
 
 
-def conclusion():
-    """Text to show after the app table."""
-    st.markdown(
-        """
-        ## Key Takeaways from the Data
+def _on_table_select(key: str, urls: list[str]) -> None:
+    """Store the URL of the tool in the selected table row as the deep-dive selection.
 
-        - **Adoption Signals Matter**: High download counts, active contributors, and ongoing issue resolutions suggest healthy, well-maintained projects.
-          However, source code activity alone can be misleading — some highly starred projects have stalled development and some with limited source code development are in heavy use in supporting planning decisions.
-        - **Sustainability Risks**: Projects with fewer than 10 contributors face a higher risk of abandonment.
-          A committed and broad contributor base can be hard to come by and may need to be cultivated with financial support rather than relying on it to grow naturally.
-        - **Usability Gaps**: Some projects do not have builds of their tools indexed online (e.g., on PyPI or conda-forge), which may indicate poor release management and hinder long-term usability.
-        - **Interoperability Potential**: Many tools serve niche roles and may only be suitable for supporting decision-making as part of a tool suite.
-          This requires tools to be interoperable, using common nomenclature and data structures.
-
-        ## Beyond Data: The Need for Qualitative Assessments
-
-        While data helps filter out the most interesting tools, deeper investigation is needed to ensure a tool is the right fit.
-        Some key qualitative factors to consider:
-
-        - **Documentation Quality**: Are installation and usage guides clear and up to date?
-        - **Community Support**: Is there an active forum, mailing list, or issue tracker?
-        - **Use Cases**: Has the tool been applied in real-world projects similar to your needs?
-        - **Licensing & Governance**: Is it permissively licensed (e.g., MIT) or does it enforce restrictions (e.g., GPL)?
-        - **Collaboration Potential**: Can multiple stakeholders contribute effectively?
-
-        **By combining live data tracking with structured qualitative evaluation**, the energy community can reduce wasted investments and ensure the best tools remain available for researchers, grid operators, project developers, investors and policymakers alike.
-
-        **Have you found this platform useful, or want to see it grow in any specific way?** Share your thoughts and suggestions on our [project homepage](https://github.com/open-energy-transition/openmod-tracker/issues)!
-        """
-    )
+    Args:
+        key (str): Session state key of the tool table.
+        urls (list[str]): Tool URLs in table row order.
+    """
+    rows = st.session_state[key]["selection"]["rows"]
+    util.set_selected_tool(urls[rows[0]] if rows else None)
 
 
 def footer():
@@ -858,7 +1064,15 @@ def main(df: pd.DataFrame):
     Args:
         df (pd.DataFrame): Table to display in app.
     """
-    reset_mode = reset()
+    # CRITICAL: Restore filter state from persistent storage on page load
+    if (
+        "filter_state_backup" in st.session_state
+        and st.session_state["filter_state_backup"]
+    ):
+        for key, value in st.session_state["filter_state_backup"].items():
+            if key not in st.session_state:  # Only restore if widget hasn't set it yet
+                st.session_state[key] = value
+
     st.sidebar.header("Table filters", divider=True)
 
     util.set_state("filters", {"toggle": [], "multiselect": [], "slider": []})
@@ -867,28 +1081,28 @@ def main(df: pd.DataFrame):
     numeric_cols = []
     filters = []
     # Show missing data info and toggle for docs column
-    exclude_nan = header_and_missing_value_toggle(df["Docs"], reset_mode)
+    exclude_nan = header_and_missing_value_toggle(df["Docs"])
     if exclude_nan:
         filters.append(util.nan_filter(df["Docs"]))
 
     # Add score filtering first.
     if util.get_state("score_toggle", False):
         st.sidebar.subheader("Score", help=COLUMN_HELP["Score"])
-        score_slider_range = slider(df["Score"], reset_mode, plot_dist=False)
+        score_slider_range = slider(df["Score"], plot_dist=False)
 
     for col in COLUMN_NAME_MAPPING.values():
         # Show missing data info and toggle for each column
-        exclude_nan = header_and_missing_value_toggle(df[col], reset_mode)
+        exclude_nan = header_and_missing_value_toggle(df[col])
         if exclude_nan:
             filters.append(util.nan_filter(df[col]))
 
         if util.is_datetime_column(df[col]):
-            slider_range = slider(df[col], reset_mode)
+            slider_range = slider(df[col])
             filters.append(date_range_filter(df[col], *slider_range))
             col_config[col] = st.column_config.DateColumn(col, help=COLUMN_HELP[col])
 
         elif util.is_numeric_column(df[col]):
-            slider_range = slider(df[col], reset_mode)
+            slider_range = slider(df[col])
 
             filters.append(numeric_range_filter(df[col], *slider_range))
 
@@ -900,14 +1114,14 @@ def main(df: pd.DataFrame):
         elif util.is_categorical_column(df[col]):
             # Categorical multiselect
             unique_values = sorted(df[col].dropna().unique().tolist())
-            selected_values = multiselect(unique_values, col, reset_mode)
+            selected_values = multiselect(unique_values, col)
             filters.append(categorical_filter(df[col], selected_values))
             col_config[col] = st.column_config.TextColumn(col, help=COLUMN_HELP[col])
 
         elif util.is_list_column(df[col]):
             # Categorical multiselect with list column entry
             unique_values = list(set(i for j in df[col].dropna().values for i in j))
-            selected_values = multiselect(unique_values, col, reset_mode)
+            selected_values = multiselect(unique_values, col)
             filters.append(list_filter(df[col], selected_values))
             col_config[col] = st.column_config.ListColumn(col, help=COLUMN_HELP[col])
 
@@ -926,26 +1140,23 @@ def main(df: pd.DataFrame):
         score_col_config = None
     # Display options
     col1, col2 = st.columns([3, 2])
-    with col2:
-        try:
-            search_result = st_keyup("Find a tool by name", value="", key="search_box")
-        except ValueError as error:
-            if "not registered" not in str(error):
-                raise
-            search_result = st.text_input(
-                "Find a tool by name",
-                value=util.get_state("search_box", ""),
-                key="search_box_fallback",
-            )
-        search_result = search_result or ""
-    filters.append(df["name_with_url"].str.lower().str.contains(search_result.lower()))
 
     filter_series = pd.concat(filters, axis=1).all(axis=1)
     df_filtered = df[filter_series].sort_values(DEFAULT_ORDER, ascending=False)
 
+    filtered_tools = dict(df_filtered["name_with_url"].str.split("#", n=1).tolist())
+    urls = list(filtered_tools)
+    util.set_state("filtered_tools", filtered_tools)
+    selected = util.get_selected_tool()
+
     with col1:
         message = create_filter_message()
         st.metric(f"Tools in view{message}", f"{len(df_filtered)} / {len(df)}")
+
+    with col2:
+        if selected in urls:
+            if st.button("🔍 Open tool deep-dive", key="open_deep_dive"):
+                st.switch_page(DEEP_DIVE_PAGE, query_params={"tool": selected})
 
     max_interactions = df["Interactions"].dropna().apply(lambda x: x.max()).max()
     col_config = {
@@ -972,14 +1183,29 @@ def main(df: pd.DataFrame):
     assert not cols_missing_config, (
         f"Missing column configuration for {cols_missing_config}"
     )
-    # Display the table
     if len(df_filtered) > 0:
+        if selected in urls:
+            st.success(f"✅ **{filtered_tools[selected]}** selected for deep-dive")
+        else:
+            st.info(
+                "💡 Click a row in the table to select a tool for deep-dive analysis"
+            )
+
+        key = f"tool_table_{hash(tuple(urls))}"
         st.dataframe(
             df_filtered,
             width="stretch",
             hide_index=True,
             column_config=col_config,
             column_order=col_config.keys(),
+            key=key,
+            on_select=functools.partial(_on_table_select, key, urls),
+            selection_mode="single-row",
+            selection_default={
+                "selection": {
+                    "rows": [urls.index(selected)] if selected in urls else []
+                }
+            },
         )
     else:
         st.warning(
@@ -994,8 +1220,15 @@ def main(df: pd.DataFrame):
     )
     add_scoring(numeric_cols)
 
-    reset_button = st.sidebar.button("🔄 Reset All Filters")
-    reset_mode = reset(reset_button)
+    st.session_state["filter_state_backup"] = {
+        key: value
+        for key, value in st.session_state.items()
+        if key.startswith(FILTER_STATE_PREFIXES)
+    }
+
+    st.sidebar.button(
+        "🔄 Reset All Filters", key="reset_filters", on_click=reset_filters
+    )
 
 
 if __name__ == "__main__":
@@ -1030,6 +1263,10 @@ if __name__ == "__main__":
         readme_path, "Our data processing approach"
     )
     preamble(latest_changes, len(df_vis), data_processing_approach_string)
+    key_takeaways()
+    st.markdown(f"**Last Update**: {latest_changes}")
+    st.markdown("---")
     main(df_vis.copy())
-    conclusion()
+    st.markdown("---")
+    ecosystem_highlights(user_stats_dir)
     footer()

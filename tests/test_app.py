@@ -6,6 +6,7 @@
 """Streamlit app test suite."""
 
 import datetime
+import logging
 import sys
 from pathlib import Path
 
@@ -14,6 +15,9 @@ from streamlit.testing.v1 import AppTest
 
 APP_PATH = Path("website").absolute()
 MAIN_PAGE = "⚡️_Tool_Repository_Metrics.py"
+DEEP_DIVE_PAGE = "pages/🔍_Tool_Deep_Dive.py"
+TOOL_URL = "https://github.com/pypsa/pypsa"
+TOOL_NAME = "PyPSA"
 
 # Add to PATH so that the relative import of `util.py` works in the app
 sys.path.append(str(APP_PATH))
@@ -144,19 +148,11 @@ class TestMainPageSessionState:
     def test_custom_scoring_toggle(self, main_page_app: AppTest):
         """Test toggling custom scoring on and off."""
         at = main_page_app
-        # Toggle scoring on
-        score_toggle = at.toggle(key="score_toggle")
-        at = score_toggle.set_value(True).run()
-
-        # Test scoring method selectbox
-        scoring_method = at.selectbox(key="scoring_method")
-        at = scoring_method.set_value("min-max").run()
-        scoring_method = at.selectbox(key="scoring_method")
-        at = scoring_method.set_value("rank").run()
-
-        # Toggle scoring off
-        score_toggle = at.toggle(key="score_toggle")
-        score_toggle.set_value(False).run()
+        at = at.toggle(key="score_toggle").set_value(True).run()
+        at = at.selectbox(key="scoring_method").set_value("min-max").run()
+        at = at.selectbox(key="scoring_method").set_value("rank").run()
+        at.toggle(key="score_toggle").set_value(False).run()
+        assert not at.exception
 
     @pytest.mark.parametrize(
         "column",
@@ -164,156 +160,142 @@ class TestMainPageSessionState:
     )
     def test_scoring_weights(self, main_page_app: AppTest, column: str):
         """Test adjusting scoring weights for each metric."""
-        at = main_page_app
-        # First enable scoring
-        score_toggle = at.toggle(key="score_toggle")
-        at = score_toggle.set_value(True).run()
-
-        # Adjust the weight for this column
-        weight_key = f"scoring_{column}"
-        number_input = at.number_input(key=weight_key)
-        at = number_input.set_value(0.8).run()
-
-
-class TestUserAnalysisPageSessionState:
-    """Test user analysis page with different session states."""
-
-    @pytest.fixture(scope="class")
-    def user_analysis_app(self) -> AppTest:
-        """Create user analysis page app instance."""
-        page_path = "pages/1_👤_Deep_Dive_-_User_Interaction_Analysis.py"
-        return AppTest.from_file(APP_PATH / page_path, default_timeout=100).run()
-
-    def test_all_tools_toggle(self, user_analysis_app: AppTest):
-        """Test toggling between all tools and subset selection."""
-        at = user_analysis_app
-        # Get the all tools toggle from sidebar
-        all_tools_toggle = at.sidebar.toggle[0]
-
-        # Toggle to show analysis for subset
-        at = all_tools_toggle.set_value(False).run()
-
-        # Try selecting specific tools
-        tool_multiselect = at.sidebar.multiselect[0]
-        # Select first two tools
-        tools_to_select = tool_multiselect.options[:2]
-        at = tool_multiselect.set_value(tools_to_select).run()
-
-        # Toggle back to all tools
-        all_tools_toggle = at.sidebar.toggle[0]
-        all_tools_toggle.set_value(True).run()
-
-    def test_single_tool_selection(self, user_analysis_app: AppTest):
-        """Test selecting a single tool for analysis."""
-        at = user_analysis_app
-        all_tools_toggle = at.sidebar.toggle[0]
-        at = all_tools_toggle.set_value(False).run()
-
-        tool_multiselect = at.sidebar.multiselect[0]
-        # Select just one tool
-        at = tool_multiselect.set_value([tool_multiselect.options[0]]).run()
+        at = main_page_app.toggle(key="score_toggle").set_value(True).run()
+        at = at.number_input(key=f"scoring_{column}").set_value(0.8).run()
         assert not at.exception
 
 
-class TestDevMetricsPageSessionState:
-    """Test development metrics page with different session states."""
+@pytest.fixture
+def main_app() -> AppTest:
+    """Create a fresh main page app instance."""
+    return AppTest.from_file(APP_PATH / MAIN_PAGE, default_timeout=100).run()
 
-    @pytest.fixture(scope="class")
-    def dev_metrics_app(self) -> AppTest:
-        """Create development metrics page app instance."""
-        page_path = "pages/2_📊_Deep_Dive_-_Project_Development_Metrics.py"
-        return AppTest.from_file(APP_PATH / page_path, default_timeout=100).run()
 
-    def test_all_tools_toggle(self, dev_metrics_app: AppTest):
-        """Test toggling between all tools and subset selection."""
-        at = dev_metrics_app
-        # Get the all tools toggle from sidebar
-        all_tools_toggle = at.sidebar.toggle[0]
+@pytest.fixture
+def deep_dive_app() -> AppTest:
+    """Create a deep-dive page app instance with a tool selected via the query parameter."""
+    at = AppTest.from_file(APP_PATH / DEEP_DIVE_PAGE, default_timeout=100)
+    at.query_params["tool"] = TOOL_URL
+    return at.run()
 
-        # Toggle to show analysis for subset
-        at = all_tools_toggle.set_value(False).run()
 
-        # Try selecting specific tools
-        tool_multiselect = at.sidebar.multiselect[0]
-        # Select a subset of tools
-        tools_to_select = tool_multiselect.options[:3]
-        at = tool_multiselect.set_value(tools_to_select).run()
+def test_proprietary_language_can_be_deselected(main_app: AppTest):
+    """With proprietary languages included, a deselected proprietary language stays deselected."""
+    at = main_app.toggle(key="exclude_proprietary").set_value(False).run()
+    languages = at.multiselect(key="multiselect_Language").value
+    assert "matlab" in languages
+    at.multiselect(key="multiselect_Language").set_value(
+        [i for i in languages if i != "matlab"]
+    ).run()
+    at.run()
+    assert "matlab" not in at.multiselect(key="multiselect_Language").value
 
-        # Toggle back to all tools
-        all_tools_toggle = at.sidebar.toggle[0]
-        all_tools_toggle.set_value(True).run()
 
-    def test_bot_interactions_toggle(self, dev_metrics_app: AppTest):
-        """Test toggling bot interactions on/off."""
-        at = dev_metrics_app
-        # Find the hide bots checkbox
-        hide_bots = at.checkbox(key="hide_bots_checkbox")
-        # Include bots
-        at = hide_bots.set_value(False).run()
-        # Get checkbox again after rerun
-        hide_bots = at.checkbox(key="hide_bots_checkbox")
-        # Exclude bots
-        hide_bots.set_value(True).run()
+def test_reset_filters(main_app: AppTest):
+    """The reset button restores filters to their defaults and keeps the selected tool."""
+    at = main_app
+    default_languages = at.multiselect(key="multiselect_Language").value
+    at.session_state["selected_tool"] = TOOL_URL
+    at.multiselect(key="multiselect_Language").set_value(["julia"]).run()
+    at.toggle(key="exclude_nan_Docs").set_value(True).run()
 
-    @pytest.mark.parametrize("resolution", ["Daily", "Weekly", "Monthly"])
-    def test_time_resolution_toggle(self, dev_metrics_app: AppTest, resolution: str):
-        """Test toggling between different time resolutions."""
-        at = dev_metrics_app
-        time_resolution = at.radio(key="time_resolution_filter")
-        time_resolution.set_value(resolution).run()
+    at.button(key="reset_filters").click().run()
 
-    def test_cumulative_toggle(self, dev_metrics_app: AppTest):
-        """Test toggling cumulative data on/off."""
-        at = dev_metrics_app
-        cumulative = at.toggle(key="cumulative_toggle")
-        # Turn off cumulative
-        at = cumulative.set_value(False).run()
-        # Get toggle again after rerun
-        cumulative = at.toggle(key="cumulative_toggle")
-        # Turn on cumulative
-        cumulative.set_value(True).run()
+    assert at.multiselect(key="multiselect_Language").value == default_languages
+    assert not at.toggle(key="exclude_nan_Docs").value
+    assert at.success[0].value == f"**{TOOL_NAME}** selected for deep-dive"
 
-    def test_date_range_slider(self, dev_metrics_app: AppTest):
-        """Test adjusting the date range slider."""
-        at = dev_metrics_app
-        date_slider = at.slider(key="date_range_slider_dev")
 
-        # For date sliders, convert timestamp floats to date objects
-        min_val = datetime.date.fromtimestamp(date_slider.min / 1_000_000)
-        max_val = datetime.date.fromtimestamp(date_slider.max / 1_000_000)
-        days_range = (max_val - min_val).days
-        quarter_days = days_range // 4
-        new_range = (
-            min_val + datetime.timedelta(days=quarter_days),
-            max_val - datetime.timedelta(days=quarter_days),
-        )
+def test_score_weights_survive_toggle(
+    main_app: AppTest, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+):
+    """Score weights keep their values when the score toggle is switched off and on, without a Streamlit warning."""
+    policy_logger = logging.getLogger("streamlit.elements.lib.policies")
+    monkeypatch.setattr(policy_logger, "handlers", [caplog.handler])
+    at = main_app.toggle(key="score_toggle").set_value(True).run()
+    at.number_input(key="scoring_Stars").set_value(0.8).run()
+    at.toggle(key="score_toggle").set_value(False).run()
+    at.toggle(key="score_toggle").set_value(True).run()
+    assert at.number_input(key="scoring_Stars").value == 0.8
+    assert not caplog.records
 
-        at = date_slider.set_value(new_range).run()
 
-        # Get slider again after rerun
-        date_slider = at.slider(key="date_range_slider_dev")
-        # Reset to full range
-        date_slider.set_value((min_val, max_val)).run()
+def test_filtered_out_tool_hidden_from_deep_dive(main_app: AppTest):
+    """A selected tool hidden by a filter stays selected in the table but is not shown in the deep-dive."""
+    at = main_app
+    at.session_state["selected_tool"] = TOOL_URL
+    at.run()
+    assert at.success[0].value == f"**{TOOL_NAME}** selected for deep-dive"
 
-    def test_combined_filters(self, dev_metrics_app: AppTest):
-        """Test combining multiple filters together."""
-        at = dev_metrics_app
+    at.multiselect(key="multiselect_Language").set_value(["julia"]).run()
+    assert not at.success
+    assert "open_deep_dive" not in [button.key for button in at.button]
+    assert at.session_state["selected_tool"] == TOOL_URL
 
-        # Disable all tools toggle and select specific tools
-        all_tools_toggle = at.sidebar.toggle[0]
-        at = all_tools_toggle.set_value(False).run()
+    at.switch_page(DEEP_DIVE_PAGE).run()
+    assert not at.exception
+    assert at.selectbox(key="tool_selector_dropdown").value is None
+    assert "No tool selected" in at.info[0].value
 
-        tool_multiselect = at.sidebar.multiselect[0]
-        at = tool_multiselect.set_value([tool_multiselect.options[0]]).run()
+    at.switch_page(MAIN_PAGE).run()
+    assert at.multiselect(key="multiselect_Language").value == ["julia"]
+    at.multiselect(key="multiselect_Language").set_value(["python"]).run()
+    assert at.success[0].value == f"**{TOOL_NAME}** selected for deep-dive"
 
-        # Change time resolution
-        time_resolution = at.radio(key="time_resolution_filter")
-        at = time_resolution.set_value("Monthly").run()
+    at.switch_page(DEEP_DIVE_PAGE).run()
+    assert at.selectbox(key="tool_selector_dropdown").value == TOOL_URL
+    assert len(at.tabs) == 4
 
-        # Toggle cumulative off
-        cumulative = at.toggle(key="cumulative_toggle")
-        at = cumulative.set_value(False).run()
 
-        # Toggle bots on
-        hide_bots = at.checkbox(key="hide_bots_checkbox")
-        hide_bots.set_value(False).run()
+def test_open_deep_dive_button(main_app: AppTest):
+    """The deep-dive button opens the deep-dive page for the selected tool."""
+    at = main_app
+    at.session_state["selected_tool"] = TOOL_URL
+    at.run().button(key="open_deep_dive").click().run()
+    assert not at.exception
+    assert at.query_params["tool"] == [TOOL_URL]
+    assert at.selectbox(key="tool_selector_dropdown").value == TOOL_URL
+
+
+def test_deep_dive_without_selection():
+    """Without a selected tool, the deep-dive page explains how to select one."""
+    at = AppTest.from_file(APP_PATH / DEEP_DIVE_PAGE, default_timeout=100).run()
+    assert not at.exception
+    assert "No tool selected" in at.info[0].value
+    assert not at.tabs
+
+
+def test_deep_dive_sidebar_selection(main_app: AppTest):
+    """Selecting a tool in the deep-dive sidebar updates the shared selection."""
+    at = main_app.switch_page(DEEP_DIVE_PAGE).run()
+    at.selectbox(key="tool_selector_dropdown").set_value(TOOL_URL).run()
+    assert at.session_state["selected_tool"] == TOOL_URL
+    assert at.query_params["tool"] == [TOOL_URL]
+    assert len(at.tabs) == 4
+
+
+@pytest.mark.parametrize(
+    ("widget", "key", "value"),
+    [
+        ("date_input", "date_range_picker", "mid-pick"),
+        ("date_input", "date_range_picker", "full-range"),
+        ("radio", "time_resolution", "Daily"),
+        ("radio", "time_resolution", "Weekly"),
+        ("radio", "time_resolution", "Monthly"),
+        ("toggle", "hide_bots_checkbox", False),
+        ("toggle", "cumulative_toggle", False),
+    ],
+)
+def test_deep_dive_widgets(deep_dive_app: AppTest, widget: str, key: str, value):
+    """Development metric widgets rerender every tab without exceptions."""
+    at = deep_dive_app
+    assert not at.exception
+    element = at.get(widget)
+    element = next(i for i in element if i.key == f"{key}_{TOOL_URL}")
+    if value == "mid-pick":
+        value = (element.value[1],)
+    elif value == "full-range":
+        value = (element.min, element.max)
+    element.set_value(value).run()
+    assert not at.exception
+    assert len(at.tabs) == 4

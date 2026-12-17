@@ -224,6 +224,45 @@ class TestMainPageFunctions:
             index=["tool1", "tool2", "tool3"],
         )
 
+    def test_compute_interaction_metrics(self, tmp_path: Path):
+        """Commits count per row, pull requests and issues once each, contributors across all interaction types, and bots not at all."""
+        rows = [
+            ("ann", "commit", "default_branch", None, "2025-03-01", "gh:a/x"),
+            ("ann", "commit", "default_branch", None, "2025-03-01", "gh:a/x"),
+            ("ann", "commit", "default_branch", None, "2025-04-01", "gh:a/x"),
+            ("bob", "pr", "author", 1, "2025-05-01", "gh:a/x"),
+            ("cat", "pr", "author", 1, "2025-05-01", "gh:a/x"),
+            ("dan", "pr", "review", 1, "2025-05-02", "gh:a/x"),
+            ("eve", "issue", "author", 1, "2025-06-01", "gh:b/y"),
+            ("fay", "issue", "comment", 1, "2025-06-02", "gh:b/y"),
+            ("gus", "stargazer", None, None, "2025-06-03", "gh:b/y"),
+            ("dependabot[bot]", "pr", "author", 2, "2025-05-03", "gh:a/x"),
+            ("ann", "commit", "default_branch", None, "2024-02-01", "gh:b/y"),
+            ("hal", "issue", "author", 2, "2024-02-01", "gh:b/y"),
+            ("ann", "commit", "default_branch", None, "2023-06-01", "gh:b/y"),
+        ]
+        columns = ["username", "interaction", "subtype", "number", "created", "repo"]
+        df = pd.DataFrame(rows, columns=columns).assign(closed=None, merged=None)
+        filepath = tmp_path / "repo_interactions.csv"
+        df.to_csv(filepath, index=False)
+
+        metrics = main_page.compute_interaction_metrics(filepath)
+
+        assert metrics["end"] == pd.Timestamp("2025-06-02")
+        assert metrics["repos"] == 2
+        assert metrics["current"] == {
+            "commit": 2,
+            "pr": 1,
+            "issue": 1,
+            "contributors": 6,
+        }
+        assert metrics["previous"] == {
+            "commit": 1,
+            "pr": 0,
+            "issue": 1,
+            "contributors": 2,
+        }
+
     def test_create_vis_table_structure(self, vis_table):
         """Test create_vis_table returns correctly structured DataFrame."""
         df = vis_table
@@ -463,10 +502,31 @@ class TestMainPageFunctions:
 class TestUserAnalysisFunctions:
     """Tests for user interaction analysis functions."""
 
-    @pytest.fixture(scope="class")
-    def user_classifications_df(self):
-        """Load user classifications CSV (class-level fixture)."""
-        return tool_deep_dive.load_user_classifications()
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://github.com/Org/Energy-Py", ["a", "c"]),
+            ("https://github.com/org/energy-py-linear", ["b", "c"]),
+            ("https://gitlab.com/org/energy.py", ["d"]),
+        ],
+    )
+    def test_filter_users_by_repo_exact_match(self, url, expected):
+        """Test that users are matched to exact repos, not repos sharing a prefix."""
+        users = pd.DataFrame(
+            {
+                "username": ["a", "b", "c", "d", "e"],
+                "repos": [
+                    "gh:org/energy-py",
+                    "gh:org/energy-py-linear",
+                    "gh:org/energy-py-linear,gh:Org/Energy-Py",
+                    "gl:org/energy.py",
+                    None,
+                ],
+            }
+        )
+        repo = tool_deep_dive.url_to_repo(url)
+        result = tool_deep_dive.filter_users_by_repo(users, repo)
+        assert result.username.tolist() == expected
 
 
 # ===== Tests for Project Development Metrics (from unified Tool Deep Dive page) =====
@@ -536,7 +596,7 @@ class TestDevMetricsFunctions:
         self, sample_interactions_df, hide_bots, expected_min_count
     ):
         """Test exclude_bot_interactions bot handling with hide_bots parameter."""
-        result = tool_deep_dive.exclude_bot_interactions(
+        result = util.exclude_bot_interactions(
             sample_interactions_df, hide_bots=hide_bots
         )
 
@@ -544,13 +604,72 @@ class TestDevMetricsFunctions:
             # When hiding bots, check that bot patterns are filtered
             df_with_bot = sample_interactions_df.copy()
             df_with_bot.loc[3, "username"] = "action-bot"
-            result_filtered = tool_deep_dive.exclude_bot_interactions(
-                df_with_bot, hide_bots=True
-            )
+            result_filtered = util.exclude_bot_interactions(df_with_bot, hide_bots=True)
             assert "action-bot" not in result_filtered["username"].values
         else:
             # When not hiding bots, all rows should be kept
             assert len(result) >= expected_min_count
+
+    @pytest.mark.parametrize(
+        ("url", "expected"),
+        [
+            ("https://github.com/org1/tool1", 3),
+            ("https://github.com/org1/tool", 0),
+            ("https://github.com/ORG2/Tool2", 2),
+        ],
+    )
+    def test_filter_interactions_by_repo_exact_match(
+        self, sample_interactions_df, url, expected
+    ):
+        """Test that interactions are matched to exact repos, not repos sharing a prefix."""
+        df = sample_interactions_df.assign(
+            repo="gh:" + sample_interactions_df.repo.str.upper()
+        )
+        repo = tool_deep_dive.url_to_repo(url)
+        result = tool_deep_dive.filter_interactions_by_repo(df, repo)
+        assert len(result) == expected
+
+    @pytest.mark.parametrize(
+        ("resample", "end_date", "expected_last"),
+        [
+            ("1D", "2024-01-17", "2024-01-17"),
+            ("1W", "2024-01-17", "2024-01-21"),
+            ("1W", "2024-01-21", "2024-01-21"),
+            ("1ME", "2024-02-10", "2024-02-29"),
+            ("1ME", "2024-02-29", "2024-02-29"),
+        ],
+    )
+    def test_reindex_to_daterange_includes_last_partial_period(
+        self, resample, end_date, expected_last
+    ):
+        """Test that the period containing the end date is kept."""
+        df = pd.DataFrame(
+            {"count": 1}, index=pd.date_range("2023-12-01", "2024-03-31", freq=resample)
+        )
+        result = tool_deep_dive._reindex_to_daterange(
+            df,
+            resample,
+            (pd.Timestamp("2024-01-02").date(), pd.Timestamp(end_date).date()),
+        )
+        assert result.index[-1] == pd.Timestamp(expected_last)
+        assert result["count"].notna().all()
+
+    @pytest.mark.parametrize(
+        ("date_range", "expected_users"),
+        [
+            (("2024-01-03", "2024-01-03"), ["user1"]),
+            (("2024-01-01", "2024-01-03"), ["user1", "user2", "user1"]),
+        ],
+    )
+    def test_date_filter_includes_whole_end_day(
+        self, sample_interactions_df, date_range, expected_users
+    ):
+        """Test that interactions during the end day are kept."""
+        df = sample_interactions_df.assign(
+            created=sample_interactions_df.created + pd.Timedelta(hours=15)
+        )
+        result = tool_deep_dive.date_filter(df, date_range)
+        assert result.username.tolist() == expected_users
 
     def test_date_filter_basic(self, sample_interactions_df):
         """Test date_filter filters by date range."""

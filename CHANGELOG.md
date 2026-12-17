@@ -30,6 +30,31 @@ and this project adheres to [Calendar Versioning](https://calver.org/).
 ### Added
 
 - New tools: xeona, NOSTES, ATLAS
+- Tool deep-dive page, which combines user interactions, development metrics, OpenSSF scores and download trends for one tool in separate tabs (#223, #267).
+- GitHub activity highlights on the main page: commits, pull requests, issues and active contributors, excluding bots, in the last 12 months across all tracked repositories, with the change from the 12 months before and the average per repository (#267).
+- Tool selection by clicking a row in the main page table.
+  The selection is shared with the deep-dive sidebar dropdown and the `tool` URL query parameter, and a button on the main page opens the deep-dive for the selected tool (#267).
+
+### Changed
+
+- The deep-dive pages for user interactions, development metrics, OpenSSF scores and download trends are replaced by the single tool deep-dive page (#223, #267).
+- A selected tool hidden by a main page filter stays selected in the table and is marked again when the filter is relaxed or reset, but the deep-dive page does not show it while it is hidden (#267).
+- The user location map follows the dark theme (#267).
+- Minimum Streamlit version is now 1.56.0 (#267).
+
+### Fixed
+
+- Deep-dive crash while a date range is only half picked (#267).
+- Deep-dive data for a tool also including repositories whose name starts with the tool's repository name (#267).
+- Last partial week or month, and interactions on the end date, missing from the deep-dive development metrics (#267).
+- Reset button not resetting the table filters until the next interaction (#267).
+- Deselected proprietary languages being added back to the language filter (#267).
+- Tools with the same name (e.g., GENeSYS-MOD) not being selectable separately (#267).
+- HTML in the input data being rendered on the deep-dive page; it is now escaped (#267).
+
+### Removed
+
+- Archived deep-dive pages and their unused page header templates (#267).
 
 ## 2026-09-28
 

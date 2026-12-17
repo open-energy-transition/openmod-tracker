@@ -4,7 +4,8 @@
 
 """Unified deep dive page combining all tool analyses."""
 
-import re
+import datetime
+import html
 from pathlib import Path
 from typing import Any
 
@@ -43,8 +44,7 @@ inventory_dir = path_cwd / "inventory" / "output"
 # ── Jinja2 environment ────────────────────────────────────────────────────────
 _templates_dir = path_cwd / "website" / "templates"
 _jinja_env = jinja2.Environment(
-    loader=jinja2.FileSystemLoader(str(_templates_dir)),
-    autoescape=jinja2.select_autoescape(["html"]),
+    loader=jinja2.FileSystemLoader(str(_templates_dir)), autoescape=True
 )
 
 # ============================================================================
@@ -60,17 +60,6 @@ def load_tools_mapping() -> pd.DataFrame:
         pd.DataFrame: DataFrame containing the filtered data of the tools.
     """
     return pd.read_csv(inventory_dir / "filtered.csv", index_col="id")
-
-
-@st.cache_data
-def load_user_classifications() -> pd.DataFrame:
-    """Load user classification data.
-
-    Returns:
-        pd.DataFrame: DataFrame containing user classifications including username,
-            company, location, and classification columns.
-    """
-    return pd.read_csv(user_stats_dir / "user_classifications.csv")
 
 
 @st.cache_data
@@ -104,145 +93,92 @@ def load_ossf_scores() -> tuple[pd.DataFrame, pd.DataFrame]:
     return scores, reasons
 
 
-@st.cache_data
-def load_downloads() -> pd.DataFrame:
-    """Load and reshape the package downloads CSV into long format.
-
-    Returns:
-        pd.DataFrame: Long-format DataFrame with columns: id, display_name, html_url,
-            pypi_package_url, anaconda_package_url, juliahub_package_url,
-            other_source, date, downloads.
-    """
-    raw = pd.read_csv(user_stats_dir / "package_downloads.csv")
-
-    # Identify date columns (format YYYY-MM)
-    date_cols = [c for c in raw.columns if re.match(r"^\d{4}-\d{2}$", c)]
-
-    # Prefer pypi_package_name as display name, fall back to id
-    raw["display_name"] = raw["pypi_package_name"].fillna(raw["id"])
-
-    # Melt to long format and drop rows with no download count
-    long = raw.melt(
-        id_vars=[
-            "id",
-            "display_name",
-            "html_url",
-            "pypi_package_url",
-            "anaconda_package_url",
-            "juliahub_package_url",
-            "other_source",
-        ],
-        value_vars=date_cols,
-        var_name="date",
-        value_name="downloads",
-    )
-    long["date"] = pd.to_datetime(long["date"])
-    long = long.dropna(subset=["downloads"]).copy()
-    long["downloads"] = long["downloads"].astype(int)
-    return long
-
-
 def _reindex_to_daterange(
-    df: pd.DataFrame, resample: str, tool_name: str
+    df: pd.DataFrame, resample: str, date_range: tuple[datetime.date, datetime.date]
 ) -> pd.DataFrame:
-    """Reindex dataframe to match the date range from the picker.
+    """Reindex dataframe to cover the selected date range, including the period that contains the end date.
 
     Args:
         df: DataFrame with DatetimeIndex to reindex.
         resample: Resampling frequency string (e.g., '1D', '1W', '1ME').
-        tool_name: Tool name used to construct the session state key.
+        date_range: Start and end date of the selected range.
 
     Returns:
-        pd.DataFrame: Reindexed DataFrame with date range from session state,
-            or original DataFrame if date range is not in session state.
+        pd.DataFrame: Reindexed DataFrame.
     """
-    date_range_key = f"date_range_picker_{tool_name}"
-    if date_range_key in st.session_state:
-        start_date, end_date = st.session_state[date_range_key]
-        return df.reindex(pd.date_range(start_date, end_date, freq=resample))
-    return df
+    freq = pd.tseries.frequencies.to_offset(resample)
+    start, end = (pd.Timestamp(i) for i in date_range)
+    return df.reindex(pd.date_range(start, freq.rollforward(end), freq=freq))
 
 
-def compute_metrics(df: pd.DataFrame) -> dict:
-    """Compute summary statistics for the metric widgets.
-
-    Args:
-        df: Long-format downloads DataFrame.
+@st.cache_data
+def all_tools() -> dict[str, str]:
+    """Map the URL of every tool in the inventory to its display name.
 
     Returns:
-        Dict with latest_month, prev_month, totals, top tool name/count,
-        all_time_total, and tool count.
+        dict[str, str]: Tool URL to tool name.
     """
-    months = sorted(df["date"].unique())
-    last_full = months[-1]
-    prev_full = months[-2] if len(months) >= 2 else None
-
-    month_totals = df.groupby("date")["downloads"].sum()
-    latest_total = int(month_totals[last_full])
-    prev_total = int(month_totals[prev_full]) if prev_full is not None else None
-
-    top_series = df[df["date"] == last_full].groupby("display_name")["downloads"].sum()
-    top_tool = str(top_series.idxmax())
-    top_tool_dl = int(top_series.max())
-
-    first_month = months[0]
-
-    return {
-        "latest_month": last_full,
-        "prev_month": prev_full,
-        "latest_total": latest_total,
-        "prev_total": prev_total,
-        "top_tool": top_tool,
-        "top_tool_downloads": top_tool_dl,
-        "all_time_total": int(df["downloads"].sum()),
-        "tools_count": int(df["display_name"].nunique()),
-        "first_month": first_month,
-    }
+    tools_df = load_tools_mapping()
+    return dict(zip(tools_df.url, tools_df.name.str.split(",").str[0]))
 
 
-def show_metrics(metrics: dict, delta_display_mode: str = "Absolute") -> None:
-    """Render st.metric widgets in a four-column row.
+def available_tools() -> dict[str, str]:
+    """Map the URL of each tool shown in the main page table to its display name.
+
+    Falls back to all tools if the main page has not been visited or its filters leave no tools.
+
+    Returns:
+        dict[str, str]: Tool URL to tool name.
+    """
+    return util.get_state("filtered_tools") or all_tools()
+
+
+def url_to_repo(url: str) -> str:
+    """Convert a tool repository URL to the lowercase `gh:`/`gl:` repo ID used in the user analysis data.
 
     Args:
-        metrics: Dict produced by compute_metrics().
-        delta_display_mode: "Absolute" or "Percentage" to control how deltas are shown.
+        url: GitHub or GitLab URL of the tool repository.
+
+    Returns:
+        str: Repo ID.
     """
-    st.subheader("💡Quick stats")
-
-    latest_label = metrics["latest_month"].strftime("%b %Y")
-    prev_label = (
-        metrics["prev_month"].strftime("%b %Y") if metrics["prev_month"] else None
+    return (
+        url.lower()
+        .replace("https://github.com/", "gh:")
+        .replace("https://gitlab.com/", "gl:")
     )
 
-    delta_str = None
-    if metrics["prev_total"] is not None and metrics["prev_total"] > 0:
-        diff = metrics["latest_total"] - metrics["prev_total"]
-        if delta_display_mode == "Percentage":
-            delta_str = f"{(diff / metrics['prev_total']) * 100:+.1f}%  vs {prev_label}"
-        else:
-            delta_str = f"{diff:+,}  vs {prev_label}"
 
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric(
-        label=f"📥 Total Downloads — {latest_label}",
-        value=f"{metrics['latest_total']:,}",
-        delta=delta_str,
-    )
-    # Render top-tool with a smaller font so long names always fit
-    col2.markdown(
-        f"<div style='font-size:0.8rem; opacity:0.6; margin-bottom:4px'>🏆 Top Tool — {latest_label}</div>"
-        f"<div style='font-size:1rem; font-weight:700; line-height:1.3; word-break:break-word'>{metrics['top_tool']}</div>"
-        f"<div style='font-size:0.85rem; opacity:0.6; margin-top:4px'>{metrics['top_tool_downloads']:,} downloads</div>",
-        unsafe_allow_html=True,
-    )
-    col3.metric(label="📦 Tools with Download Data", value=str(metrics["tools_count"]))
+def filter_users_by_repo(user_stats_df: pd.DataFrame, repo: str) -> pd.DataFrame:
+    """Keep users who interacted with exactly the given repo.
 
-    date_range = f"from {metrics['first_month'].strftime('%b %Y')} to {metrics['latest_month'].strftime('%b %Y')}"
-    col4.metric(
-        label="🌐 All-Time Tracked Downloads",
-        value=f"{metrics['all_time_total']:,}",
-        help=f"Sum of all downloads {date_range}",
+    Args:
+        user_stats_df: User classifications with a comma-separated `repos` column.
+        repo: Lowercase repo ID.
+
+    Returns:
+        pd.DataFrame: Filtered user classifications.
+    """
+    in_repo = (
+        user_stats_df.repos.fillna("")
+        .str.lower()
+        .str.split(",")
+        .apply(lambda repos: repo in repos)
     )
+    return user_stats_df[in_repo]
+
+
+def filter_interactions_by_repo(df: pd.DataFrame, repo: str) -> pd.DataFrame:
+    """Keep interactions with exactly the given repo.
+
+    Args:
+        df: Repository interactions with a `repo` column.
+        repo: Lowercase repo ID.
+
+    Returns:
+        pd.DataFrame: Filtered interactions.
+    """
+    return df[df.repo.str.lower() == repo]
 
 
 def get_tool_id_from_url(url: str) -> str | None:
@@ -259,44 +195,6 @@ def get_tool_id_from_url(url: str) -> str | None:
     if not match.empty:
         return match.index[0]
     return None
-
-
-def on_tool_dropdown_change() -> None:
-    """Callback function to handle tool dropdown selection change.
-
-    Updates session state to sync with main page table selection.
-    """
-    if "tool_selector_dropdown" in st.session_state:
-        selected_tool_name = st.session_state.tool_selector_dropdown
-
-        # If None is selected (placeholder), clear the selection
-        if selected_tool_name is None:
-            util.set_state("selected_tool_names", [])
-            util.set_state("selected_tool_urls", [])
-            util.set_state("persisted_tool_selection", None)
-            return
-
-        filtered_tools = util.get_state("filtered_tools", [])
-
-        if not filtered_tools:
-            # If filtered_tools is empty, try to load all tools
-            tools_df = load_tools_mapping()
-            filtered_tools = [
-                {"name": name.split(",")[0] if "," in name else name, "url": url}
-                for name, url in zip(tools_df["name"], tools_df["url"])
-            ]
-
-        tool_urls_map = {tool["name"]: tool["url"] for tool in filtered_tools}
-
-        if selected_tool_name and selected_tool_name in tool_urls_map:
-            selected_tool_url = tool_urls_map[selected_tool_name]
-            util.set_state("selected_tool_names", [selected_tool_name])
-            util.set_state("selected_tool_urls", [selected_tool_url])
-            # Update persisted selection for main page table sync
-            name_with_url = f"{selected_tool_url}#{selected_tool_name}"
-            util.set_state("persisted_tool_selection", name_with_url)
-            # Clear the filter flag since user made an explicit selection
-            util.set_state("selection_cleared_by_filter", False)
 
 
 # ============================================================================
@@ -367,23 +265,17 @@ def render_user_interaction_section(tool_url: str, container: Any) -> None:
             """
         )
 
-    user_stats_df = load_user_classifications()
-
-    # Convert URL to repo format
-    repo = tool_url.replace("https://github.com/", "gh:").replace(
-        "https://gitlab.com/", "gl:"
+    user_stats_df = util.load_user_classifications(
+        user_stats_dir / "user_classifications.csv"
     )
-
-    # Filter users who interacted with this repo
-    user_in_repos = user_stats_df.repos.str.contains(repo, case=False, na=False)
-    filtered_df = user_stats_df[user_in_repos]
+    filtered_df = filter_users_by_repo(user_stats_df, url_to_repo(tool_url))
 
     if filtered_df.empty:
         container.info("No user interaction data available for this tool.")
         return
 
     # User classification bar chart
-    container.markdown("### User Types Across All Repositories")
+    container.markdown("### User Types Engaging with Repository")
     class_counts = filtered_df.classification.value_counts()
     fig = px.bar(
         class_counts.to_frame("Number of Users").reset_index(),
@@ -449,50 +341,7 @@ def render_user_interaction_section(tool_url: str, container: Any) -> None:
 
         # Geographic map
         container.markdown("### Geographic Map")
-        locations_count = filtered_df.location.value_counts()
-
-        # Detect theme for map colors
-        try:
-            is_dark = st.get_option("theme.base") == "dark"
-        except Exception:
-            is_dark = False
-
-        if is_dark:
-            land_color = "rgb(30, 30, 35)"
-            ocean_color = "rgb(14, 17, 23)"
-            coastline_color = "rgb(100, 100, 100)"
-            country_color = "rgb(80, 80, 80)"
-        else:
-            land_color = "rgb(243, 243, 243)"
-            ocean_color = "rgb(220, 240, 255)"
-            coastline_color = "rgb(80, 80, 80)"
-            country_color = "rgb(150, 150, 150)"
-
-        fig = px.choropleth(
-            locations_count.rename_axis(index="country")
-            .to_frame("Number of Users")
-            .reset_index(),
-            locations="country",
-            locationmode="ISO-3",
-            color="Number of Users",
-            hover_name="country",
-            color_continuous_scale=px.colors.sequential.Viridis,
-            title="Users by location",
-        )
-        fig.update_layout(
-            geo=dict(
-                showframe=True,
-                showcoastlines=True,
-                projection_type="equirectangular",
-                landcolor=land_color,
-                oceancolor=ocean_color,
-                coastlinecolor=coastline_color,
-                countrycolor=country_color,
-            ),
-            margin=dict(l=0, r=0, t=50, b=0),
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-        )
+        fig = util.user_locations_map(filtered_df.location, "Users by location")
         container.plotly_chart(
             fig, width="stretch", config=FIG_CONFIG, key="country_map"
         )
@@ -503,7 +352,9 @@ def render_user_interaction_section(tool_url: str, container: Any) -> None:
 # ============================================================================
 
 
-def date_filter(df: pd.DataFrame, date_range: tuple[str, str]) -> pd.DataFrame:
+def date_filter(
+    df: pd.DataFrame, date_range: tuple[datetime.date, datetime.date]
+) -> pd.DataFrame:
     """Filter DataFrame by date range.
 
     Filters rows where created, closed, or merged dates fall within the specified range.
@@ -511,13 +362,15 @@ def date_filter(df: pd.DataFrame, date_range: tuple[str, str]) -> pd.DataFrame:
 
     Args:
         df: DataFrame to filter containing 'created', 'closed', and 'merged' columns.
-        date_range: Tuple of (start_date, end_date) in YYYY-MM-DD format for filtering.
+        date_range: Start and end date for filtering, both inclusive of the whole day.
 
     Returns:
         pd.DataFrame: Filtered DataFrame containing only rows within the date range.
     """
+    start = pd.Timestamp(date_range[0])
+    end = pd.Timestamp(date_range[1]) + pd.Timedelta(days=1)
     for dt_col in ["created", "closed", "merged"]:
-        df = df[df[dt_col].fillna(df.created).between(*date_range)]
+        df = df[df[dt_col].fillna(df.created).between(start, end, inclusive="left")]
 
     return df
 
@@ -603,21 +456,21 @@ def plot_totals_metrics(
     df: pd.DataFrame,
     resolution: str,
     color_map: dict,
+    date_range: tuple[datetime.date, datetime.date],
     cumulative: bool = True,
-    tool_name: str = "",
 ) -> go.Figure:
     """Create cumulative or periodic metrics timeline chart.
 
     Aggregates forks, commits, stars, issues, and PRs over time at the specified
-    resolution. Applies date range filtering from session state if available.
+    resolution and shows them over the selected date range.
 
     Args:
         df: DataFrame containing interaction data with 'interaction', 'subtype',
             and 'created' columns.
         resolution: Time resolution for resampling ('Daily', 'Weekly', or 'Monthly').
         color_map: Dictionary mapping metric names to colors.
+        date_range: Start and end date to show.
         cumulative: Whether to show cumulative counts. Defaults to True.
-        tool_name: Tool name for accessing session state. Defaults to "".
 
     Returns:
         go.Figure: Plotly Figure showing repository metrics over time.
@@ -639,8 +492,7 @@ def plot_totals_metrics(
     else:
         totals_df_filled = totals_df.fillna(0)
 
-    # Apply date range filter to display
-    totals_df_filled = _reindex_to_daterange(totals_df_filled, resample, tool_name)
+    totals_df_filled = _reindex_to_daterange(totals_df_filled, resample, date_range)
 
     plot_df = (
         totals_df_filled.stack()
@@ -659,19 +511,22 @@ def plot_totals_metrics(
 
 
 def plot_open_metrics(
-    df: pd.DataFrame, resolution: str, color_map: dict, tool_name: str = ""
+    df: pd.DataFrame,
+    resolution: str,
+    color_map: dict,
+    date_range: tuple[datetime.date, datetime.date],
 ) -> go.Figure:
     """Create open issues and PRs timeline chart.
 
     Calculates net open issues/PRs (created minus closed) and includes new comments
-    and reviews. Applies date range filtering from session state if available.
+    and reviews, shown over the selected date range.
 
     Args:
         df: DataFrame containing interaction data with 'interaction', 'subtype',
             'created', 'closed', and 'merged' columns.
         resolution: Time resolution for resampling ('Daily', 'Weekly', or 'Monthly').
         color_map: Dictionary mapping metric names to colors.
-        tool_name: Tool name for accessing session state date range. Defaults to "".
+        date_range: Start and end date to show.
 
     Returns:
         go.Figure: Plotly Figure showing open issues, PRs, and engagement over time.
@@ -719,8 +574,7 @@ def plot_open_metrics(
         }
     )
 
-    # Apply date range filter to display
-    all_df = _reindex_to_daterange(all_df, resample, tool_name)
+    all_df = _reindex_to_daterange(all_df, resample, date_range)
 
     plot_df = (
         all_df.stack()
@@ -736,46 +590,6 @@ def plot_open_metrics(
         category_orders={"Interaction": OPEN_METRICS},
     )
     return fig
-
-
-def exclude_bot_interactions(df: pd.DataFrame, hide_bots: bool = True) -> pd.DataFrame:
-    """Filter out interactions by bots.
-
-    Removes rows where username matches common bot patterns including dependabot,
-    actions, renovate, codecov, and other automated services.
-
-    Args:
-        df: DataFrame containing user interaction data with 'username' column.
-        hide_bots: Whether to filter out bot interactions. Defaults to True.
-
-    Returns:
-        pd.DataFrame: Filtered DataFrame with bot interactions removed if hide_bots
-            is True, otherwise returns the original DataFrame unchanged.
-    """
-    bot_patterns = [
-        "-bot",
-        r"\[bot\]",
-        "actions",
-        "dependabot",
-        "JuliaTagBot",
-        "pudlbot",
-        "codebot",
-        "renovate",
-        "sonarqube",
-        "codecov",
-        "coveralls",
-        "pre-commit-ci",
-        "pull-request-size",
-        "copilot",
-        "github-advanced-security",
-        "coderabbitai",
-    ]
-    if hide_bots:
-        mask = ~df["username"].str.contains(
-            "|".join(bot_patterns), case=False, na=False
-        )
-        df = df[mask]
-    return df
 
 
 def detailed_org_contributions_breakdown(
@@ -1126,9 +940,7 @@ def _prs_with_reviews_caption(df: pd.DataFrame) -> None:
         )
 
 
-def render_project_development_section(
-    tool_url: str, tool_name: str, container: Any
-) -> None:
+def render_project_development_section(tool_url: str, container: Any) -> None:
     """Render complete project development metrics.
 
     Displays repository timelines, top contributors, organizational breakdown,
@@ -1136,10 +948,8 @@ def render_project_development_section(
 
     Args:
         tool_url: GitHub or GitLab URL of the tool repository.
-        tool_name: Display name of the tool.
         container: Streamlit container to render the section into.
     """
-    # Add explanatory text
     container.markdown(
         """
         Activity on source code repositories can tell us about how tools are being developed and maintained.
@@ -1155,12 +965,7 @@ def render_project_development_section(
     )
 
     df = load_repo_interactions()
-
-    # Convert URL to repo format
-    repo = tool_url.replace("https://github.com/", "gh:").replace(
-        "https://gitlab.com/", "gl:"
-    )
-    filtered_df = df[df.repo.str.contains(repo, case=False)]
+    filtered_df = filter_interactions_by_repo(df, url_to_repo(tool_url))
 
     if filtered_df.empty:
         container.info("No development metrics available for this tool.")
@@ -1187,7 +992,7 @@ def render_project_development_section(
         "Resolution",
         options=["Daily", "Weekly", "Monthly"],
         index=1,
-        key=f"time_resolution_{tool_name}",
+        key=f"time_resolution_{tool_url}",
         help="Select the time resolution for the timelines.",
         horizontal=True,
     )
@@ -1199,38 +1004,33 @@ def render_project_development_section(
         value=(max(min_date, initial_min), max_date),
         min_value=min_date,
         max_value=max_date,
-        key=f"date_range_picker_{tool_name}",
+        key=f"date_range_picker_{tool_url}",
         help="Filter interactions by date range. Click to open calendar picker.",
     )
 
-    # Handle date range input (returns tuple when both dates selected)
-    if isinstance(date_range, tuple) and len(date_range) == 2:
-        start_date, end_date = date_range
-    else:
-        # Fallback if only one date selected
-        start_date = end_date = (
-            date_range if not isinstance(date_range, tuple) else date_range[0]
-        )
+    if len(date_range) == 1:
+        date_range = (date_range[0], date_range[0])
 
     # Bot filter checkbox
     hide_bots = container.toggle(
         "Hide bot interactions",
         value=True,
-        key=f"hide_bots_checkbox_{tool_name}",
+        key=f"hide_bots_checkbox_{tool_url}",
         help="Filter out automated bot interactions (e.g., actions, codecov, pre-commit-ci).",
     )
 
-    filtered_df = exclude_bot_interactions(filtered_df, hide_bots=hide_bots)
+    filtered_df = util.exclude_bot_interactions(filtered_df, hide_bots=hide_bots)
+    time_filtered_df = date_filter(filtered_df, date_range)
 
     # Cumulative toggle
     cumulative = container.toggle(
         "Toggle cumulative totals",
         value=True,
-        key=f"cumulative_toggle_{tool_name}",
+        key=f"cumulative_toggle_{tool_url}",
         help="When enabled, shows running totals accumulated over time. When disabled, shows counts for each time period.",
     )
 
-    if filtered_df.empty:
+    if time_filtered_df.empty:
         container.info("No data available for the selected date range.")
         return
 
@@ -1245,12 +1045,10 @@ def render_project_development_section(
         filtered_df,
         resolution=resolution,
         color_map=color_map,
+        date_range=date_range,
         cumulative=cumulative,
-        tool_name=tool_name,
     )
-    container.plotly_chart(
-        fig_cumulative, width="stretch", key=f"cumulative_metrics_{tool_name}"
-    )
+    container.plotly_chart(fig_cumulative, width="stretch", key="cumulative_metrics")
 
     # Create open metrics chart (pass FULL data, plotting function handles date range display)
     color_map_open = {
@@ -1260,10 +1058,10 @@ def render_project_development_section(
         filtered_df,
         resolution=resolution,
         color_map=color_map_open,
-        tool_name=tool_name,
+        date_range=date_range,
     )
     container.plotly_chart(
-        fig_open, width="stretch", key=f"open_metrics_{tool_name}", config=FIG_CONFIG
+        fig_open, width="stretch", key="open_metrics", config=FIG_CONFIG
     )
 
     # Top contributors - apply date filter for this section
@@ -1275,9 +1073,6 @@ def render_project_development_section(
     For instance, some repositories squash all commits made in a Pull Request into a single commit before merging it into the default project branch.
     This will result in fewer commits being recorded for contributors to those repositories.
     """)
-
-    # Apply date filter to match original page behavior
-    time_filtered_df = date_filter(filtered_df, (str(start_date), str(end_date)))
 
     top_users = (
         time_filtered_df.loc[
@@ -1302,10 +1097,12 @@ def render_project_development_section(
 
     # Prepare global data for histogram comparison
     # Load all tools data with same filters (bot filtering + date filtering)
-    global_df = exclude_bot_interactions(df, hide_bots=hide_bots)
-    time_filtered_global_df = date_filter(global_df, (str(start_date), str(end_date)))
+    global_df = util.exclude_bot_interactions(df, hide_bots=hide_bots)
+    time_filtered_global_df = date_filter(global_df, date_range)
 
-    user_classifications_df = load_user_classifications()
+    user_classifications_df = util.load_user_classifications(
+        user_stats_dir / "user_classifications.csv"
+    )
     detailed_org_contributions_breakdown(time_filtered_df, user_classifications_df)
     resolution_histograms(time_filtered_df, time_filtered_global_df)
     engagement_histograms(time_filtered_df, time_filtered_global_df)
@@ -1425,7 +1222,7 @@ def build_tool_detail_table(
     return template.render(rows=rows)
 
 
-def render_ossf_section(tool_url: str, tool_name: str, container: Any) -> None:
+def render_ossf_section(tool_url: str, container: Any) -> None:
     """Render OSSF security scores.
 
     Displays OpenSSF Scorecard results with color-coded scores and detailed
@@ -1433,10 +1230,8 @@ def render_ossf_section(tool_url: str, tool_name: str, container: Any) -> None:
 
     Args:
         tool_url: GitHub or GitLab URL of the tool repository.
-        tool_name: Display name of the tool.
         container: Streamlit container to render the section into.
     """
-    # Add explanatory text
     container.markdown(
         """
         The dashboard provides a detailed view of the [OpenSSF Scorecard](https://github.com/ossf/scorecard?tab=readme-ov-file#what-is-scorecard) results for each tool in our inventory.
@@ -1667,9 +1462,6 @@ def show_package_metrics(
     Args:
         tool_df: Long-format downloads DataFrame filtered for the selected tool with
             columns: date, downloads, display_name, html_url, pypi_package_url, etc.
-        all_downloads_df: Long-format downloads DataFrame for all tools (currently unused
-            but kept for consistency).
-        tool_name: Display name of the selected tool.
         container: Streamlit container to render the metrics into.
         delta_display_mode: Format for displaying deltas, either "Absolute" for numeric
             difference or "Percentage" for percentage change. Defaults to "Absolute".
@@ -1688,7 +1480,7 @@ def show_package_metrics(
     # Repository link
     url = first_row.get("html_url")
     if pd.notna(url):
-        url = str(url)
+        url = html.escape(str(url))
         if "github.com" in url:
             icon = "https://github.com/favicon.ico"
             host = "GitHub"
@@ -1708,7 +1500,7 @@ def show_package_metrics(
     pypi_url = first_row.get("pypi_package_url")
     if pd.notna(pypi_url):
         links_html += (
-            f'<a href="{pypi_url}" target="_blank" style="text-decoration:none; color:inherit; margin-right:12px;">'
+            f'<a href="{html.escape(pypi_url)}" target="_blank" style="text-decoration:none; color:inherit; margin-right:12px;">'
             f'<img src="https://pypi.org/static/images/logo-small.0e0855d0.svg" width="13" '
             f'style="{icon_style}">'
             f"PyPI</a>"
@@ -1718,7 +1510,7 @@ def show_package_metrics(
     anaconda_url = first_row.get("anaconda_package_url")
     if pd.notna(anaconda_url):
         links_html += (
-            f'<a href="{anaconda_url}" target="_blank" style="text-decoration:none; color:inherit; margin-right:12px;">'
+            f'<a href="{html.escape(anaconda_url)}" target="_blank" style="text-decoration:none; color:inherit; margin-right:12px;">'
             f'<img src="https://conda.io/en/latest/_static/conda_logo.svg" width="13" '
             f'style="{icon_style}">'
             f"Conda</a>"
@@ -1728,7 +1520,7 @@ def show_package_metrics(
     juliahub_url = first_row.get("juliahub_package_url")
     if pd.notna(juliahub_url):
         links_html += (
-            f'<a href="{juliahub_url}" target="_blank" style="text-decoration:none; color:inherit; margin-right:12px;">'
+            f'<a href="{html.escape(juliahub_url)}" target="_blank" style="text-decoration:none; color:inherit; margin-right:12px;">'
             f'<img src="https://juliahub.com/favicon.ico" width="13" '
             f'style="{icon_style}">'
             f"JuliaHub</a>"
@@ -1737,7 +1529,7 @@ def show_package_metrics(
     # Other sources (Maven, Cargo, etc.)
     other_source = first_row.get("other_source")
     if pd.notna(other_source):
-        other_source_str = str(other_source)
+        other_source_str = html.escape(str(other_source))
         if "central.sonatype.com" in other_source_str:
             links_html += (
                 f'<a href="{other_source_str}" target="_blank" style="text-decoration:none; color:inherit; margin-right:12px;">'
@@ -1895,7 +1687,7 @@ def render_downloads_section(tool_url: str, tool_name: str, container: Any) -> N
         tool_name: Display name of the tool.
         container: Streamlit container to render the section into.
     """
-    df = load_downloads()
+    df = util.load_downloads(user_stats_dir / "package_downloads.csv")
 
     # Get all available tools with download data
     available_tools = sorted(df["display_name"].unique().tolist())
@@ -1981,15 +1773,6 @@ if __name__ == "__main__":
     st.set_page_config(page_title="Tool Deep Dive", page_icon="🔍", layout="wide")
     st.title("🔍 Tool Deep Dive")
 
-    # Track session continuity
-    if "session_initialized" not in st.session_state:
-        st.session_state["session_initialized"] = True
-        st.session_state["session_counter"] = 0
-    else:
-        st.session_state["session_counter"] = (
-            st.session_state.get("session_counter", 0) + 1
-        )
-
     # Add custom CSS for plot shadows and dark mode support
     st.markdown(
         """
@@ -2046,150 +1829,47 @@ if __name__ == "__main__":
         unsafe_allow_html=True,
     )
 
-    # Get filtered tools from main page (Workflow 2)
-    filtered_tools = util.get_state("filtered_tools", [])
+    tools = available_tools()
+    tool_names = all_tools()
+    selected = util.get_selected_tool()
+    urls = list(tools)
 
-    # If no filtered tools available, load all tools
-    if not filtered_tools:
-        tools_df = load_tools_mapping()
-        # Extract first name from comma-separated names (consistent with main page)
-        filtered_tools = [
-            {"name": name.split(",")[0] if "," in name else name, "url": url}
-            for name, url in zip(tools_df["name"], tools_df["url"])
-        ]
-        util.set_state("filtered_tools", filtered_tools)
-
-    # Get selected tools from session state
-    selected_names = util.get_state("selected_tool_names", [])
-    selected_urls = util.get_state("selected_tool_urls", [])
-    selection_cleared = util.get_state("selection_cleared_by_filter", False)
-
-    # Create dropdown for tool selection (Workflow 3)
-    tool_names = [tool["name"] for tool in filtered_tools]
-    tool_urls_map = {tool["name"]: tool["url"] for tool in filtered_tools}
-
-    # Check if user has made a selection (from main page or previous dropdown interaction)
-    has_selection = (
-        selected_names
-        and selected_urls
-        and len(selected_names) > 0
-        and len(selected_urls) > 0
+    st.sidebar.header("Tool Selection", divider=True)
+    st.sidebar.markdown(
+        f"**{len(urls)} tool{'s' if len(urls) != 1 else ''}** available"
+        + ("\n\n_(filtered by main page)_" if len(urls) < len(tool_names) else "")
+    )
+    st.sidebar.selectbox(
+        "Select a tool to analyze:",
+        options=urls,
+        format_func=tools.__getitem__,
+        index=urls.index(selected) if selected in urls else None,
+        placeholder="-- Select a tool --",
+        key="tool_selector_dropdown",
+        on_change=lambda: util.set_selected_tool(
+            st.session_state.tool_selector_dropdown
+        ),
     )
 
-    # Show dropdown in sidebar if there are tools available
-    if tool_names:
-        st.sidebar.header("Tool Selection", divider=True)
-        st.sidebar.markdown(
-            f"**{len(tool_names)} tool{'s' if len(tool_names) != 1 else ''}** available"
-            + (
-                "\n\n_(filtered by main page)_"
-                if len(tool_names) < len(load_tools_mapping())
-                else ""
-            )
-        )
-
-        # Only show dropdown with a default if there's an existing selection
-        if has_selection:
-            if selected_names[0] in tool_names:
-                default_index = tool_names.index(selected_names[0])
-            else:
-                default_index = 0
-
-            selected_tool_name = st.sidebar.selectbox(
-                "Select a tool to analyze:",
-                options=tool_names,
-                index=default_index,
-                key="tool_selector_dropdown",
-                on_change=on_tool_dropdown_change,
-            )
-
-            # Use selection from main page (will be updated if dropdown changes)
-            name_of_tool = selected_names[0]
-            url_of_tool = selected_urls[0]
-        else:
-            # No selection - show dropdown with placeholder and don't default to index 0
-            selected_tool_name = st.sidebar.selectbox(
-                "Select a tool to analyze:",
-                options=[None] + tool_names,  # Add None as first option
-                format_func=lambda x: "-- Select a tool --" if x is None else x,
-                index=0,  # Default to None
-                key="tool_selector_dropdown",
-                on_change=on_tool_dropdown_change,
-            )
-
-            if selection_cleared:
-                # Tool was filtered out - show message
-                st.info(
-                    "🔍 The previously selected tool has been filtered out on the main page. "
-                    "Please adjust filters or select a different tool from the sidebar."
-                )
-                st.stop()
-            else:
-                # No selection yet - show prompt
-                st.sidebar.info("👆 Please select a tool to view its analysis")
-                st.info(
-                    "👈 No tool selected. Please select a tool from the sidebar dropdown or go back to the main page."
-                )
-                st.markdown(
-                    """
-                    ### How to use this page:
-
-                    **Workflow 1**: Select from main page
-                    1. Go to the main **Tool Repository Metrics** page
-                    2. Click "Select" button next to a tool
-                    3. Return to this page to see the detailed analysis
-
-                    **Workflow 2**: Filter then select
-                    1. Go to the main **Tool Repository Metrics** page
-                    2. Use the sidebar filters to narrow down tools
-                    3. Click "Select" button next to a tool
-                    4. Return to this page - the sidebar dropdown will show only filtered tools
-
-                    **Workflow 3**: Direct selection
-                    1. Use the dropdown in the **sidebar** (←) to select a tool
-                    2. The page will automatically update with the analysis
-                    """
-                )
-                st.stop()
-    elif not selected_names:
+    if selected not in tools:
         st.info(
-            "👈 Please select a tool from the main page or use the sidebar dropdown."
-        )
-        st.markdown(
             """
-            ### How to use this page:
+            👈 No tool selected. To choose a tool for the deep-dive, either:
 
-            **Workflow 1**: Select from main page
-            1. Go to the main **Tool Repository Metrics** page
-            2. Click "Select" button next to a tool
-            3. Return to this page to see the detailed analysis
-
-            **Workflow 2**: Filter then select
-            1. Go to the main **Tool Repository Metrics** page
-            2. Use the sidebar filters to narrow down tools
-            3. Click "Select" button next to a tool
-            4. Return to this page - the sidebar dropdown will show only filtered tools
-
-            **Workflow 3**: Direct selection
-            1. Use the dropdown in the **sidebar** (←) to select any tool
-            2. The selection will sync with the main page
+            1. click a row in the table on the main **Tool Repository Metrics** page
+               (use its sidebar filters to narrow down the list of tools), or
+            2. pick a tool in the sidebar dropdown, which lists the tools in view on the main page.
             """
         )
         st.stop()
-    else:
-        # Fallback to previously selected tool if dropdown is empty but selection exists
-        name_of_tool = selected_names[0]
-        url_of_tool = selected_urls[0]
 
-    # Render glowy page header
     header_template = _jinja_env.get_template("tool_deep_dive_header.html.jinja")
     header_html = header_template.render(
-        html_url=url_of_tool, selected_tool=name_of_tool
+        html_url=selected, selected_tool=tool_names[selected]
     )
     st.markdown(header_html, unsafe_allow_html=True)
     st.markdown("---")
 
-    # Create horizontal tabs for different analyses
     tab1, tab2, tab3, tab4 = st.tabs(
         [
             "👤 User Interactions",
@@ -2200,13 +1880,13 @@ if __name__ == "__main__":
     )
 
     with tab1:
-        render_user_interaction_section(url_of_tool, st.container())
+        render_user_interaction_section(selected, st.container())
 
     with tab2:
-        render_project_development_section(url_of_tool, name_of_tool, st.container())
+        render_project_development_section(selected, st.container())
 
     with tab3:
-        render_ossf_section(url_of_tool, name_of_tool, st.container())
+        render_ossf_section(selected, st.container())
 
     with tab4:
-        render_downloads_section(url_of_tool, name_of_tool, st.container())
+        render_downloads_section(selected, tool_names[selected], st.container())

@@ -6,7 +6,8 @@
 """Create Streamlit web app to visualise tool inventory data."""
 
 import datetime
-import re
+import functools
+import html
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Literal
@@ -116,6 +117,14 @@ LICENSE_GROUPS: dict[str, list[str]] = {
 EXTRA_COLUMNS = ["name_with_url", "Docs", "Score", "Interactions"]
 DEFAULT_ORDER = "Stars"
 NOT_OPEN_SOURCE_LANGUAGES = ["gams", "matlab", "jetbrains mps", "powerbuilder", "ampl"]
+FILTER_STATE_PREFIXES = (
+    "slider_",
+    "multiselect_",
+    "exclude_",
+    "score_toggle",
+    "scoring_",
+)
+DEEP_DIVE_PAGE = "pages/🔍_Tool_Deep_Dive.py"
 
 
 @st.cache_data
@@ -365,11 +374,11 @@ def add_scoring(cols: list[str]) -> float:
         score_cols = st.columns(len(cols))
         for i, score_col in enumerate(score_cols):
             col_name = cols[i]
+            st.session_state.setdefault(f"scoring_{col_name}", 0.5)
             number = score_col.number_input(
                 label=col_name,
                 min_value=0.0,
                 max_value=1.0,
-                value=0.5,
                 step=0.1,
                 format="%0.01f",
                 key=f"scoring_{col_name}",
@@ -395,88 +404,6 @@ def update_score_col(df: pd.DataFrame) -> pd.Series:
     normalised_data = normalise(df, scoring_method)
     score = normalised_data.mul(scores).div(sum(scores.values())).sum(axis=1).mul(100)
     return score
-
-
-def user_locations_map(
-    user_stats_df: pd.DataFrame, container: st.delta_generator.DeltaGenerator = st
-):
-    """Display world map showing geographic distribution of users.
-
-    Args:
-        user_stats_df: DataFrame containing user classification data.
-        container: Streamlit container for rendering. Defaults to st.
-    """
-    locations_count = user_stats_df.location.value_counts()
-
-    # Add a world map visualization
-    container.subheader("🌍 User Geographic Distribution")
-
-    fig = px.choropleth(
-        locations_count.rename_axis(index="country")
-        .to_frame("Number of Users")
-        .reset_index(),
-        locations="country",
-        locationmode="ISO-3",
-        color="Number of Users",
-        hover_name="country",
-        color_continuous_scale=px.colors.sequential.Viridis,
-        title="Users by location across all tools",
-    )
-    fig.update_layout(
-        geo=dict(
-            showframe=True,
-            showcoastlines=True,
-            projection_type="equirectangular",
-            landcolor="rgb(243, 243, 243)",  # Light gray land
-            oceancolor="rgb(220, 240, 255)",  # Light blue ocean
-            coastlinecolor="rgb(80, 80, 80)",  # Darker coast lines
-            countrycolor="rgb(150, 150, 150)",  # Gray country borders
-        ),
-        margin=dict(l=0, r=0, t=50, b=0),  # Tight margins
-        paper_bgcolor="rgba(0,0,0,0)",  # Transparent background
-        plot_bgcolor="rgba(0,0,0,0)",  # Transparent plot area
-    )
-    container.plotly_chart(fig, key="ecosystem_country_map", width="stretch")
-
-
-def load_downloads(filepath: Path) -> pd.DataFrame:
-    """Load and reshape the package downloads CSV into long format.
-
-    Parameters:
-        filepath: Path to package_downloads.csv.
-
-    Returns:
-        Long-format DataFrame with columns: id, display_name, html_url,
-        pypi_package_url, anaconda_package_url, juliahub_package_url,
-        other_source, date, downloads.
-    """
-    raw = pd.read_csv(filepath)
-
-    # Identify date columns (format YYYY-MM)
-    date_cols = [c for c in raw.columns if re.match(r"^\d{4}-\d{2}$", c)]
-
-    # Prefer pypi_package_name as display name, fall back to id
-    raw["display_name"] = raw["pypi_package_name"].fillna(raw["id"])
-
-    # Melt to long format and drop rows with no download count
-    long = raw.melt(
-        id_vars=[
-            "id",
-            "display_name",
-            "html_url",
-            "pypi_package_url",
-            "anaconda_package_url",
-            "juliahub_package_url",
-            "other_source",
-        ],
-        value_vars=date_cols,
-        var_name="date",
-        value_name="downloads",
-    )
-    long["date"] = pd.to_datetime(long["date"])
-    long = long.dropna(subset=["downloads"]).copy()
-    long["downloads"] = long["downloads"].astype(int)
-    return long
 
 
 def compute_download_metrics(df: pd.DataFrame) -> dict:
@@ -543,7 +470,7 @@ def show_download_metrics(metrics: dict) -> None:
     # Render top-tool with a smaller font so long names always fit
     col2.markdown(
         f"<div style='font-size:0.8rem; color:gray; margin-bottom:4px'>🏆 Top Tool — {latest_label}</div>"
-        f"<div style='font-size:1rem; font-weight:700; line-height:1.3; word-break:break-word'>{metrics['top_tool']}</div>"
+        f"<div style='font-size:1rem; font-weight:700; line-height:1.3; word-break:break-word'>{html.escape(metrics['top_tool'])}</div>"
         f"<div style='font-size:0.85rem; color:gray; margin-top:4px'>{metrics['top_tool_downloads']:,} downloads</div>",
         unsafe_allow_html=True,
     )
@@ -557,42 +484,106 @@ def show_download_metrics(metrics: dict) -> None:
     )
 
 
-def ecosystem_highlights(user_stats_dir: Path, tool_stats_dir: Path):
-    """Display ecosystem highlights section with user map and download stats.
+GITHUB_ACTIVITY = {
+    "commit": ("🔨 Commits", "Commits to the default branch, excluding bots."),
+    "pr": (
+        "🔀 Pull Requests Opened",
+        "Pull requests opened, counted once each, excluding bots.",
+    ),
+    "issue": ("🐛 Issues Opened", "Issues opened, counted once each, excluding bots."),
+    "contributors": (
+        "👥 Active Contributors",
+        "GitHub users who committed, opened, reviewed or commented on a pull request or issue, excluding bots.",
+    ),
+}
+
+
+@st.cache_data
+def compute_interaction_metrics(filepath: Path, n_months: int = 12) -> dict:
+    """Count GitHub activity across all tracked repositories in the latest period and the period before it.
+
+    Args:
+        filepath: Path to user interactions csv.
+        n_months: Length of each period in months, ending at the latest interaction.
+
+    Returns:
+        Dict with the period end, period length, number of tracked repositories,
+        and for the `current` and `previous` periods the number of commits, pull requests,
+        issues and active contributors.
+    """
+    df = util.exclude_bot_interactions(interaction_df(filepath))
+    df = df[df["interaction"].isin(["commit", "pr", "issue"])].drop_duplicates()
+    items = df[(df["interaction"] == "commit") | (df["subtype"] == "author")]
+    repeated = items.duplicated(["interaction", "repo", "number"])
+    items = items[~repeated | (items["interaction"] == "commit")]
+
+    end = df["created"].max()
+    offset = pd.DateOffset(months=n_months)
+
+    def summarise(start: pd.Timestamp, stop: pd.Timestamp) -> dict[str, int]:
+        in_items = items[(items["created"] > start) & (items["created"] <= stop)]
+        in_df = df[(df["created"] > start) & (df["created"] <= stop)]
+        counts = in_items.groupby("interaction").size()
+        return {key: int(counts.get(key, 0)) for key in ["commit", "pr", "issue"]} | {
+            "contributors": int(in_df["username"].nunique())
+        }
+
+    return {
+        "end": end,
+        "n_months": n_months,
+        "repos": int(df["repo"].nunique()),
+        "current": summarise(end - offset, end),
+        "previous": summarise(end - 2 * offset, end - offset),
+    }
+
+
+def show_interaction_metrics(metrics: dict) -> None:
+    """Render GitHub activity st.metric widgets in a four-column row, with per-repository averages below.
+
+    Args:
+        metrics: Dict produced by compute_interaction_metrics().
+    """
+    st.subheader("💻 GitHub Activity")
+    n_months = metrics["n_months"]
+    current = metrics["current"]
+    for col, (key, (label, help_text)) in zip(st.columns(4), GITHUB_ACTIVITY.items()):
+        diff = current[key] - metrics["previous"][key]
+        col.metric(
+            label=label,
+            value=f"{current[key]:,}",
+            delta=f"{diff:+,} vs previous {n_months} months",
+            help=help_text,
+        )
+    repos = metrics["repos"]
+    st.caption(
+        f"Counts cover the {n_months} months to {metrics['end']:%d %b %Y} across {repos} tracked repositories. "
+        f"On average, each repository had {current['commit'] / repos:,.0f} commits, "
+        f"{current['pr'] / repos:,.0f} pull requests and {current['issue'] / repos:,.0f} new issues."
+    )
+
+
+def ecosystem_highlights(user_stats_dir: Path) -> None:
+    """Display ecosystem highlights section with user map, download stats and GitHub activity stats.
 
     Args:
         user_stats_dir: Path to directory containing user analysis output files.
-        tool_stats_dir: Path to directory containing tool stats.
     """
     st.header("🌟 Ecosystem Highlights", divider=True)
-
-    # Load user classifications data
-    try:
-        user_classifications = user_stats_dir / "user_classifications.csv"
-        if user_classifications.exists():
-            user_df = pd.read_csv(user_classifications)
-            user_locations_map(user_df)
-        else:
-            st.info("User classification data not available")
-    except Exception as e:
-        st.warning(f"Could not load user classification data: {e}")
-
+    st.subheader("🌍 User Geographic Distribution")
+    user_df = util.load_user_classifications(
+        user_stats_dir / "user_classifications.csv"
+    )
+    fig = util.user_locations_map(
+        user_df.location, "Users by location across all tools"
+    )
+    st.plotly_chart(fig, key="ecosystem_country_map", width="stretch")
     st.markdown("---")
-
-    # Load and display download metrics
-    try:
-        downloads_file = user_stats_dir / "package_downloads.csv"
-        if downloads_file.exists():
-            downloads_df = load_downloads(downloads_file)
-            if not downloads_df.empty:
-                metrics = compute_download_metrics(downloads_df)
-                show_download_metrics(metrics)
-            else:
-                st.info("No download data available")
-        else:
-            st.info("Download data file not found")
-    except Exception as e:
-        st.warning(f"Could not load download data: {e}")
+    downloads_df = util.load_downloads(user_stats_dir / "package_downloads.csv")
+    show_download_metrics(compute_download_metrics(downloads_df))
+    st.markdown("---")
+    show_interaction_metrics(
+        compute_interaction_metrics(user_stats_dir / "repo_interactions.csv")
+    )
 
 
 def normalise(
@@ -614,13 +605,12 @@ def normalise(
 
 
 def slider(
-    col: pd.Series, reset_mode: bool, plot_dist: bool = True
+    col: pd.Series, plot_dist: bool = True
 ) -> tuple[float, float] | tuple[datetime.date, datetime.date]:
     """Generate a slider for numeric / datetime table data.
 
     Args:
         col (pd.Series): Data table column.
-        reset_mode (bool): Whether to reset slider to initial values.
         plot_dist (bool): If True, add a distribution plot of the column's data above the slider.
 
     Returns:
@@ -634,8 +624,7 @@ def slider(
     else:
         default_range = (col.min(), col.max())
 
-    # Initialize on first run or force reset
-    if reset_mode or state_name not in st.session_state:
+    if state_name not in st.session_state:
         st.session_state[state_name] = default_range
 
     # Get current value for distribution plot
@@ -663,13 +652,12 @@ def slider(
     return selected_range
 
 
-def multiselect(unique_values: list[str], col: str, reset_mode: bool) -> list[str]:
+def multiselect(unique_values: list[str], col: str) -> list[str]:
     """Generate a multiselect box for categorical table data.
 
     Args:
         unique_values (list[str]): Unique categorical values.
         col (str): Column name.
-        reset_mode (bool): Whether to reset multiselect to initial values.
 
     Returns:
         list[str]: values given by multiselect to use in data table filtering.
@@ -679,110 +667,45 @@ def multiselect(unique_values: list[str], col: str, reset_mode: bool) -> list[st
           We handle that directly in this method.
     """
     state_name = f"multiselect_{col}"
+    is_language = col.lower() == "language"
+    exclude_proprietary = is_language and proprietary_language_toggle(
+        state_name, unique_values
+    )
 
-    # Handle language-specific logic first
-    if col.lower() == "language":
-        exclude_proprietary = proprietary_language_toggle(reset_mode)
-        # Calculate what should be selected based on proprietary toggle
-        if exclude_proprietary:
-            default_selected = sorted(
-                set(unique_values).difference(NOT_OPEN_SOURCE_LANGUAGES)
-            )
-        else:
-            default_selected = unique_values
-    else:
-        default_selected = unique_values
+    if state_name not in st.session_state:
+        st.session_state[state_name] = (
+            sorted(set(unique_values).difference(NOT_OPEN_SOURCE_LANGUAGES))
+            if exclude_proprietary
+            else unique_values
+        )
+    elif exclude_proprietary:
+        st.session_state[state_name] = sorted(
+            set(st.session_state[state_name]).difference(NOT_OPEN_SOURCE_LANGUAGES)
+        )
 
-    # Initialize on first run or force reset
-    if reset_mode or state_name not in st.session_state:
-        st.session_state[state_name] = default_selected
-    else:
-        # For language column, adjust existing selection if proprietary toggle changed
-        if col.lower() == "language":
-            current = st.session_state[state_name]
-            if exclude_proprietary:
-                # Remove proprietary languages from selection
-                st.session_state[state_name] = sorted(
-                    set(current).difference(NOT_OPEN_SOURCE_LANGUAGES)
-                )
-            else:
-                # Add back any proprietary that were previously selected
-                previously_selected = st.session_state.get(
-                    "selected_proprietary", set()
-                )
-                st.session_state[state_name] = sorted(
-                    set(current) | previously_selected.intersection(unique_values)
-                )
-
-    # DON'T pass default - let Streamlit read from session_state automatically via key
     selected_values = st.sidebar.multiselect(
         f"Select {col} values", options=unique_values, key=state_name
     )
-
-    if col.lower() == "language" and not util.get_state("exclude_proprietary"):
-        util.set_state(
-            "selected_proprietary",
-            set(selected_values).intersection(NOT_OPEN_SOURCE_LANGUAGES),
-        )
 
     if selected_values != unique_values:
         util.get_state("filters")["multiselect"].append(col)
     return selected_values
 
 
-def reset(button_press: bool = False) -> bool:
-    """Return result of the reset button having been pressed.
-
-    Args:
-        button_press (bool, optional): If pressed, this will be True. Defaults to False.
-
-    Returns:
-        bool: True if it is time to reset, False otherwise.
-    """
-    # Reset filters button and logic
-    if button_press:
-        # Clear all filter-related session state keys immediately
-        keys_to_clear = [
-            k
-            for k in list(st.session_state.keys())
-            if k.startswith(
-                (
-                    "slider_",
-                    "multiselect_",
-                    "exclude_nan_",
-                    "exclude_proprietary",
-                    "score_toggle",
-                    "scoring_",
-                    "scoring_method",
-                )
-            )
-        ]
-        # DEBUG: Log what we're deleting
-        st.session_state["last_reset_deleted"] = len(keys_to_clear)
-        for key in keys_to_clear:
+def reset_filters() -> None:
+    """Clear all filter-related session state so that widgets are reinitialised with their defaults."""
+    for key in list(st.session_state.keys()):
+        if key.startswith(FILTER_STATE_PREFIXES):
             del st.session_state[key]
-        # Also clear the search box and selected proprietary languages
-        if "search_box" in st.session_state:
-            st.session_state["search_box"] = ""
-        if "selected_proprietary" in st.session_state:
-            del st.session_state["selected_proprietary"]
-        # Clear the backup too
-        if "filter_state_backup" in st.session_state:
-            del st.session_state["filter_state_backup"]
-        # Clear the filter flag when resetting filters
-        util.set_state("selection_cleared_by_filter", False)
-        # Return True so widgets know to use defaults
-        return True
-
-    return False
+    st.session_state.pop("selected_proprietary", None)
+    st.session_state.pop("filter_state_backup", None)
 
 
-def header_and_missing_value_toggle(col: pd.Series, reset_mode: bool) -> bool:
+def header_and_missing_value_toggle(col: pd.Series) -> bool:
     """Create sidebar subheader and missing value toggle for a column.
 
     Args:
         col (pd.Series): Stats table column.
-        reset_mode (bool): Whether to reset multiselect to initial values.
 
     Returns:
         bool: True if there are NaN values and the missing value toggle is switched on.
@@ -792,11 +715,9 @@ def header_and_missing_value_toggle(col: pd.Series, reset_mode: bool) -> bool:
     missing_count = col.isnull().sum()
     state_name = f"exclude_nan_{name}"
     if missing_count > 0:
-        # Initialize on first run or force reset
-        if reset_mode or state_name not in st.session_state:
+        if state_name not in st.session_state:
             st.session_state[state_name] = False
 
-        # DON'T pass value - let Streamlit read from session_state automatically via key
         exclude_nan = st.sidebar.toggle(
             f"Exclude {missing_count} tools missing `{name}` data", key=state_name
         )
@@ -807,27 +728,47 @@ def header_and_missing_value_toggle(col: pd.Series, reset_mode: bool) -> bool:
     return exclude_nan
 
 
-def proprietary_language_toggle(reset_mode: bool) -> bool:
+def _on_proprietary_toggle(multiselect_key: str, unique_values: list[str]) -> None:
+    """Remove proprietary languages from, or restore them to, the language multiselect when the toggle changes.
+
+    Args:
+        multiselect_key (str): Session state key of the language multiselect.
+        unique_values (list[str]): Language multiselect options.
+    """
+    current = set(st.session_state[multiselect_key])
+    if st.session_state["exclude_proprietary"]:
+        st.session_state["selected_proprietary"] = current.intersection(
+            NOT_OPEN_SOURCE_LANGUAGES
+        )
+    else:
+        previously_selected = st.session_state.get(
+            "selected_proprietary", set(NOT_OPEN_SOURCE_LANGUAGES)
+        )
+        st.session_state[multiselect_key] = sorted(
+            current | previously_selected.intersection(unique_values)
+        )
+
+
+def proprietary_language_toggle(multiselect_key: str, unique_values: list[str]) -> bool:
     """Create toggle to add / remove tools using proprietary languages.
 
     Args:
-        reset_mode (bool): Whether to reset multiselect to initial values.
+        multiselect_key (str): Session state key of the language multiselect.
+        unique_values (list[str]): Language multiselect options.
 
     Returns:
-        bool: True if there are NaN values and the missing value toggle is switched on.
+        bool: True if tools using proprietary languages are to be excluded.
     """
     state_name = "exclude_proprietary"
-    # Initialize on first run or force reset
-    if reset_mode or state_name not in st.session_state:
+    if state_name not in st.session_state:
         st.session_state[state_name] = True
 
-    # DON'T pass value - let Streamlit read from session_state automatically via key
-    exclude_proprietary = st.sidebar.toggle(
+    return st.sidebar.toggle(
         "Exclude tools which can only run with access to proprietary software",
         key=state_name,
+        on_change=_on_proprietary_toggle,
+        args=(multiselect_key, unique_values),
     )
-    util.init_state("selected_proprietary", set(NOT_OPEN_SOURCE_LANGUAGES))
-    return exclude_proprietary
 
 
 @st.cache_data
@@ -1081,28 +1022,15 @@ def key_takeaways():
     )
 
 
-def on_dropdown_change():
-    """Callback function for tool dropdown selection.
+def _on_table_select(key: str, urls: list[str]) -> None:
+    """Store the URL of the tool in the selected table row as the deep-dive selection.
 
-    Handles tool selection from the dropdown and updates session state accordingly.
-    Retrieves tool_map from session state to map tool names to URLs.
+    Args:
+        key (str): Session state key of the tool table.
+        urls (list[str]): Tool URLs in table row order.
     """
-    selected = st.session_state.tool_dropdown_selector
-    tool_map = util.get_state("tool_map", {})
-
-    if selected != "(None)" and selected in tool_map:
-        name_with_url, url = tool_map[selected]
-        util.set_state("selected_tool_names", [selected])
-        util.set_state("selected_tool_urls", [url])
-        util.set_state("persisted_tool_selection", name_with_url)
-        # Clear the filter flag since user made an explicit selection
-        util.set_state("selection_cleared_by_filter", False)
-    elif selected == "(None)":
-        util.set_state("selected_tool_names", [])
-        util.set_state("selected_tool_urls", [])
-        util.set_state("persisted_tool_selection", None)
-        # This is a manual deselection, not a filter clear
-        util.set_state("selection_cleared_by_filter", False)
+    rows = st.session_state[key]["selection"]["rows"]
+    util.set_selected_tool(urls[rows[0]] if rows else None)
 
 
 def footer():
@@ -1145,7 +1073,6 @@ def main(df: pd.DataFrame):
             if key not in st.session_state:  # Only restore if widget hasn't set it yet
                 st.session_state[key] = value
 
-    reset_mode = reset()
     st.sidebar.header("Table filters", divider=True)
 
     util.set_state("filters", {"toggle": [], "multiselect": [], "slider": []})
@@ -1154,28 +1081,28 @@ def main(df: pd.DataFrame):
     numeric_cols = []
     filters = []
     # Show missing data info and toggle for docs column
-    exclude_nan = header_and_missing_value_toggle(df["Docs"], reset_mode)
+    exclude_nan = header_and_missing_value_toggle(df["Docs"])
     if exclude_nan:
         filters.append(util.nan_filter(df["Docs"]))
 
     # Add score filtering first.
     if util.get_state("score_toggle", False):
         st.sidebar.subheader("Score", help=COLUMN_HELP["Score"])
-        score_slider_range = slider(df["Score"], reset_mode, plot_dist=False)
+        score_slider_range = slider(df["Score"], plot_dist=False)
 
     for col in COLUMN_NAME_MAPPING.values():
         # Show missing data info and toggle for each column
-        exclude_nan = header_and_missing_value_toggle(df[col], reset_mode)
+        exclude_nan = header_and_missing_value_toggle(df[col])
         if exclude_nan:
             filters.append(util.nan_filter(df[col]))
 
         if util.is_datetime_column(df[col]):
-            slider_range = slider(df[col], reset_mode)
+            slider_range = slider(df[col])
             filters.append(date_range_filter(df[col], *slider_range))
             col_config[col] = st.column_config.DateColumn(col, help=COLUMN_HELP[col])
 
         elif util.is_numeric_column(df[col]):
-            slider_range = slider(df[col], reset_mode)
+            slider_range = slider(df[col])
 
             filters.append(numeric_range_filter(df[col], *slider_range))
 
@@ -1187,14 +1114,14 @@ def main(df: pd.DataFrame):
         elif util.is_categorical_column(df[col]):
             # Categorical multiselect
             unique_values = sorted(df[col].dropna().unique().tolist())
-            selected_values = multiselect(unique_values, col, reset_mode)
+            selected_values = multiselect(unique_values, col)
             filters.append(categorical_filter(df[col], selected_values))
             col_config[col] = st.column_config.TextColumn(col, help=COLUMN_HELP[col])
 
         elif util.is_list_column(df[col]):
             # Categorical multiselect with list column entry
             unique_values = list(set(i for j in df[col].dropna().values for i in j))
-            selected_values = multiselect(unique_values, col, reset_mode)
+            selected_values = multiselect(unique_values, col)
             filters.append(list_filter(df[col], selected_values))
             col_config[col] = st.column_config.ListColumn(col, help=COLUMN_HELP[col])
 
@@ -1217,89 +1144,19 @@ def main(df: pd.DataFrame):
     filter_series = pd.concat(filters, axis=1).all(axis=1)
     df_filtered = df[filter_series].sort_values(DEFAULT_ORDER, ascending=False)
 
-    # Store filtered tools for deep dive dropdown (Workflow 2 & 3)
-    filtered_tool_data = (
-        df_filtered["name_with_url"]
-        .apply(
-            lambda x: {
-                "name": x.split("#")[1] if "#" in x else x,
-                "url": x.split("#")[0] if "#" in x else x,
-            }
-        )
-        .tolist()
-    )
-    util.set_state("filtered_tools", filtered_tool_data)
+    filtered_tools = dict(df_filtered["name_with_url"].str.split("#", n=1).tolist())
+    urls = list(filtered_tools)
+    util.set_state("filtered_tools", filtered_tools)
+    selected = util.get_selected_tool()
 
     with col1:
         message = create_filter_message()
         st.metric(f"Tools in view{message}", f"{len(df_filtered)} / {len(df)}")
 
     with col2:
-        # Create dropdown for tool selection in place of search box
-        if len(df_filtered) > 0:
-            current_selection = util.get_state("persisted_tool_selection", None)
-
-            tool_options = ["(None)"]  # Option to deselect
-            tool_map = {}
-
-            for idx, row in df_filtered.iterrows():
-                name_with_url = row["name_with_url"]
-                parts = name_with_url.split("#")
-                if len(parts) == 2:
-                    name = parts[1]
-                    url = parts[0]
-                else:
-                    name = name_with_url
-                    url = name_with_url
-
-                tool_options.append(name)
-                tool_map[name] = (name_with_url, url)
-
-            # Find current selection index
-            default_idx = 0
-            # Check if selection was cleared by filter
-            selection_cleared = util.get_state("selection_cleared_by_filter", False)
-            if selection_cleared:
-                # Keep dropdown at "(None)" when tool was filtered out
-                default_idx = 0
-            elif current_selection:
-                # Try to find the current selection in the filtered list
-                for name, (name_url, _) in tool_map.items():
-                    if name_url == current_selection:
-                        default_idx = tool_options.index(name)
-                        break
-
-            # Store tool_map in session state for the callback to access
-            util.set_state("tool_map", tool_map)
-
-            # Dropdown selection with callback
-            st.selectbox(
-                "Select tool for deep-dive",
-                options=tool_options,
-                index=default_idx,
-                key="tool_dropdown_selector",
-                on_change=on_dropdown_change,
-            )
-
-    # Restore selection if there's a persisted selection
-    # This needs to happen after every filter change to maintain selection when the tool is still visible
-    persisted_selection = util.get_state("persisted_tool_selection", None)
-    if persisted_selection:
-        # Find the row in current filtered view
-        matching_rows = df_filtered[df_filtered["name_with_url"] == persisted_selection]
-        if not matching_rows.empty:
-            # Tool is still in filtered view - update selection to new row index
-            row_index = df_filtered.index.get_loc(matching_rows.index[0])
-            st.session_state.tool_selection_table = {"selection": {"rows": [row_index]}}
-        else:
-            # Tool was filtered out - clear all selection state
-            if "tool_selection_table" in st.session_state:
-                st.session_state.tool_selection_table = {"selection": {"rows": []}}
-            util.set_state("selected_tool_names", [])
-            util.set_state("selected_tool_urls", [])
-            util.set_state("persisted_tool_selection", None)
-            # Set a flag to indicate this was an explicit clear (not just "no selection yet")
-            util.set_state("selection_cleared_by_filter", True)
+        if selected in urls:
+            if st.button("🔍 Open tool deep-dive", key="open_deep_dive"):
+                st.switch_page(DEEP_DIVE_PAGE, query_params={"tool": selected})
 
     max_interactions = df["Interactions"].dropna().apply(lambda x: x.max()).max()
     col_config = {
@@ -1326,44 +1183,52 @@ def main(df: pd.DataFrame):
     assert not cols_missing_config, (
         f"Missing column configuration for {cols_missing_config}"
     )
-    # Display banner and table
     if len(df_filtered) > 0:
-        # Show banner based on stored state
-        current_names = util.get_state("selected_tool_names", [])
-
-        if current_names:
-            st.success(f"✅ **{current_names[0]}** selected for deep-dive")
+        if selected in urls:
+            st.success(f"✅ **{filtered_tools[selected]}** selected for deep-dive")
         else:
             st.info(
-                "💡 Use the dropdown menu above to select a tool for deep-dive analysis"
+                "💡 Click a row in the table to select a tool for deep-dive analysis"
             )
 
-        # Display the full Streamlit dataframe with all columns
+        key = f"tool_table_{hash(tuple(urls))}"
         st.dataframe(
             df_filtered,
             width="stretch",
             hide_index=True,
             column_config=col_config,
             column_order=col_config.keys(),
-            key="tool_display_table",
+            key=key,
+            on_select=functools.partial(_on_table_select, key, urls),
+            selection_mode="single-row",
+            selection_default={
+                "selection": {
+                    "rows": [urls.index(selected)] if selected in urls else []
+                }
+            },
         )
     else:
         st.warning(
             "No data matches the current filter criteria. Try adjusting your filters."
         )
+    st.subheader("📊 Score tools your way")
+    st.markdown(
+        """
+        You can create your own tool scores by combining the metrics that matter most to you.
+        First, toggle the scoring column.
+        Then, adjust the weights applied to each numeric metric to fit your preferences."""
+    )
+    add_scoring(numeric_cols)
 
-    # CRITICAL: Backup all filter state to persistent storage
-    # This runs after all widgets are created, so we capture their current state
-    filter_state = {}
-    for key in st.session_state.keys():
-        if key.startswith(
-            ("slider_", "multiselect_", "exclude_", "score_toggle", "scoring_")
-        ):
-            filter_state[key] = st.session_state[key]
-    st.session_state["filter_state_backup"] = filter_state
+    st.session_state["filter_state_backup"] = {
+        key: value
+        for key, value in st.session_state.items()
+        if key.startswith(FILTER_STATE_PREFIXES)
+    }
 
-    reset_button = st.sidebar.button("🔄 Reset All Filters")
-    reset_mode = reset(reset_button)
+    st.sidebar.button(
+        "🔄 Reset All Filters", key="reset_filters", on_click=reset_filters
+    )
 
 
 if __name__ == "__main__":
@@ -1376,15 +1241,6 @@ if __name__ == "__main__":
     st.set_page_config(
         page_title="Tool Repository Metrics", page_icon="⚡️", layout="wide"
     )
-
-    # CRITICAL: Initialize a sentinel key to check if session state persists
-    if "session_initialized" not in st.session_state:
-        st.session_state["session_initialized"] = True
-        st.session_state["session_counter"] = 0
-    else:
-        st.session_state["session_counter"] = (
-            st.session_state.get("session_counter", 0) + 1
-        )
 
     st.title("Open Energy Modelling Tool Tracker")
     st.text(
@@ -1412,5 +1268,5 @@ if __name__ == "__main__":
     st.markdown("---")
     main(df_vis.copy())
     st.markdown("---")
-    ecosystem_highlights(user_stats_dir, tool_stats_dir)
+    ecosystem_highlights(user_stats_dir)
     footer()
